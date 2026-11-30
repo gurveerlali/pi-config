@@ -50,6 +50,7 @@ Anything replaced is first copied or moved to `<repo>/../pi-config-backup-<times
 | `BRANCH_PREFIX` | branches are `<prefix>/<ticket>-<topic>` |
 | `MAIN_REPO` | `owner/name` of your main GitHub repo |
 | `REPO_ROOT` | its main checkout (`~/name`); worktrees are `<REPO_ROOT>-<ticket>` |
+| `PR_REVIEWER` | reviewer or bot the `reviews` Herdr mod tracks; empty skips that mod |
 | `LINEAR_WORKSPACE` | Linear workspace slug for the `linear-project-graph` skill; empty skips the skill |
 | `CONFIG_REPO`, `OVERLAY_REPO`, `AGENT_SWAP_REPO` | repos `bootstrap.sh` clones |
 | `POST_CLONE_CMD` | run in `REPO_ROOT` after cloning (e.g. `mise trust && mise run setup`) |
@@ -66,6 +67,7 @@ Built in: `{{HOME}}`, `{{REPO_NAME}}` (basename of `REPO_ROOT`), `{{REPO_DIR}}` 
 | `extensions/notes.ts` | `~/.pi/agent/extensions/notes.ts` | rendered |
 | `skills/tidy`, `skills/linear-project-graph` | `~/.pi/agent/skills/…` | rendered directories |
 | `skills/tla-spec-review` | `~/.pi/agent/skills/…` | linked directory |
+| `herdr-mods/{dunce,reviews,wtsearch}` | `~/.config/herdr-app/mods/<mod>` | rendered (`dunce`, `reviews`) or linked (`wtsearch`). `reviews` is skipped while `PR_REVIEWER` is empty |
 | `claude/themes`, `claude/bin/pi-statusline.py` | `~/.claude/…` | linked |
 
 | Overlay path | Live path |
@@ -93,7 +95,7 @@ Overlay files that don't exist are skipped, so a new user can start with just `c
 | `models-store.json`, `trust.json` | runtime cache and machine-specific trust |
 | `sessions/`, `plans/`, `tmp*/`, `conductor/`, `install/`, `bin/`, `git/`, `npm/` under `~/.pi/agent` | runtime data and installs pi manages |
 | `~/.config/herdr-app` runtime (`herdr-app.sock`, `telemetry/`, `data/`, `frame/`, `view.json`, `window.json`, `shared.json`, `seen.json`, `installed.json`, `icons/`, update notes, the app's own `AGENTS.md` and `*.d.ts`) | sockets, state and files the app regenerates |
-| overlay `herdr-app/mods/*/gpui-kit.d.ts`, `mods/dunce/render-diagram` | generated typings and a compiled binary (git-ignored; rebuild with `swiftc render-diagram.swift -o render-diagram` in `mods/dunce`) |
+| `gpui-kit.d.ts` in every mod, `herdr-mods/dunce/render-diagram` | generated typings and a compiled binary (git-ignored) |
 | `~/.claude` and `~/.gemini/antigravity-cli` runtime (history, projects, sessions, logs, databases) | per-session data |
 | `skills/gh-stack` | third-party skill from [github/gh-stack](https://github.com/github/gh-stack); reinstall from upstream |
 | `~/.ssh` | keys are secrets: password manager, or generate new ones |
@@ -128,9 +130,13 @@ Tools that write their own config can replace a link with a plain file (an edito
 
 agent-swap (optional, a separate repo) links pi skills into Claude Code and agy and shares the rendered `~/.pi/agent/AGENTS.md`. Set `AGENT_SWAP_REPO` in `config.env` and `bootstrap.sh` installs it; its machine-specific `config.local.json` lives in your overlay. After changing links, run `agent status` and `agent sync` (a dry run by default).
 
-## Herdr and third-party files
+## Herdr mods and third-party files
 
-Herdr's mods, themes, layouts and its Herdr-managed pi extension are not in the core: they are the app's own files, so they sit in the private overlay. The same goes for third-party skill snapshots. If you publish your own overlay-free fork, leave them out too.
+`herdr-mods/` has three mods written for this setup: `wtsearch` (cmd-shift-f worktree search), `dunce` (plain-language PR explainer with before/after diagrams; needs `pi`, `gh` and a Swift compiler for the renderer) and `reviews` (a live PR board). Herdr's own shipped mods, personal clones of them, themes, layouts and the Herdr-managed pi extension are not here: they are the app's files, so they sit in the private overlay. The same goes for third-party skill snapshots. In your own fork, keep them out of anything you publish.
+
+`dunce/render-diagram` is a compiled binary and `gpui-kit.d.ts` is generated; both are git-ignored. Build the renderer with `swiftc render-diagram.swift -o render-diagram` in `herdr-mods/dunce`.
+
+For the older Herdr (the multiplexer, with plugins linked via `herdr plugin link`), see [gurveerlali/herdr](https://github.com/gurveerlali/herdr): a markdown viewer (`hmd`), a worktree search plugin and a config.
 
 ## Licence
 

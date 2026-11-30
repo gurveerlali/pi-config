@@ -168,6 +168,10 @@ ovl() {
   if [[ ! -e "$src" ]]; then say skip "$dst (overlay has no $1)"; return; fi
   do_link "$src" "$dst"
 }
+# config_has KEY: true if config.env gives KEY a non-empty value.
+config_has() { grep -Eq "^$1=\"?[^\" #]" "$CONFIG"; }
+# A child directory may list config keys it needs in a `.requires` file; it is skipped when one is empty.
+requires_ok() { local k; [[ -f "$1/.requires" ]] || return 0; while read -r k; do [[ -z "$k" ]] || config_has "$k" || return 1; done < "$1/.requires"; }
 # core_children <repo dir rel> <live dir>: the live dir stays a real directory (the app may add things to it);
 # each child directory of the repo dir is linked or rendered into it.
 core_children() {
@@ -178,7 +182,11 @@ core_children() {
     backup_move "$dstdir"; say unlinked "$dstdir (old directory link moved to $BACKUP; contents stay in the repo)"
   fi
   [[ $MODE == check || $MODE == uninstall ]] || mkdir -p "$dstdir"
-  for c in "$srcdir"/*/; do c="${c%/}"; core "$1/$(basename "$c")" "$dstdir/$(basename "$c")"; done
+  for c in "$srcdir"/*/; do
+    c="${c%/}"
+    if ! requires_ok "$c"; then say skip "$dstdir/$(basename "$c") (needs $(tr '\n' ' ' < "$c/.requires")set in config.env)"; continue; fi
+    core "$1/$(basename "$c")" "$dstdir/$(basename "$c")"
+  done
 }
 
 # ovl_children <overlay dir rel> <live dir>: like core_children, for directories kept in the overlay.
@@ -220,11 +228,12 @@ core claude/bin/pi-statusline.py "$HOME/.claude/bin/pi-statusline.py"
 # Antigravity (agy)
 ovl agy/settings.json "$HOME/.gemini/antigravity-cli/settings.json"
 
-# Herdr app: config only (no sockets, telemetry, data, view/window state). Mods, themes and layouts are Herdr's own
-# files plus personal edits, so they live in the overlay, not the (publishable) core.
+# Herdr app: config only (no sockets, telemetry, data, view/window state). The generic mods written for this setup are in
+# the core (herdr-mods/); Herdr's shipped mods, personal clones, themes and layouts live in the overlay.
 ovl herdr-app/settings.json "$HOME/.config/herdr-app/settings.json"
 ovl herdr-app/keys.json "$HOME/.config/herdr-app/keys.json"
-ovl_children herdr-app/mods "$HOME/.config/herdr-app/mods"
+core_children herdr-mods "$HOME/.config/herdr-app/mods"      # my own mods (generic, in the core)
+ovl_children herdr-app/mods "$HOME/.config/herdr-app/mods"   # Herdr's shipped mods and personal clones
 ovl herdr-app/themes "$HOME/.config/herdr-app/themes"
 ovl herdr-app/layouts "$HOME/.config/herdr-app/layouts"
 
