@@ -131,3 +131,7 @@ agent-swap (optional, a separate repo) links pi skills into Claude Code and agy 
 ## Herdr and third-party files
 
 Herdr's mods, themes, layouts and its Herdr-managed pi extension are not in the core: they are the app's own files, so they sit in the private overlay. The same goes for third-party skill snapshots. If you publish your own overlay-free fork, leave them out too.
+
+## Licence
+
+MIT, see `LICENSE`.
