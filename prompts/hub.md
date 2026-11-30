@@ -63,8 +63,8 @@ Request: $ARGUMENTS
 
      | Model family | Harness | argv (the task is the last element, or the `task` field) |
      |---|---|---|
-     | Claude (Opus, Sonnet, Haiku) | Claude Code | `["claude","--model","claude-opus-5-5","<task>"]` (also `claude-sonnet-5-5`, `claude-haiku-5-5`; Vertex via `CLAUDE_CODE_USE_VERTEX` in ~/.zshrc) |
-     | Gemini (Neon, Carbon, Hydrogen, Argon, Flash) | Antigravity `agy` | `["agy","--model","gemini-4-neon-medium","-i","<task>"]`; the thinking level is part of the model ID (`-low/-medium/-high/-xhigh`; list with `agy models`). Flags before `-i`. Auth is gcloud ADC (`AGY_ADC_AUTH=1` in ~/.zshrc). |
+     | Claude (Opus, Sonnet, Haiku) | Claude Code | `["claude","--model","claude-opus-5-5","--effort","<level>","<task>"]` (also `claude-sonnet-5-5`, `claude-haiku-5-5`; Vertex via `CLAUDE_CODE_USE_VERTEX` in ~/.zshrc) |
+     | Gemini (Neon, Carbon, Hydrogen, Argon, Flash) | Antigravity `agy` | `["agy","--model","gemini-4-neon-<level>","-i","<task>"]`; the thinking level is part of the model ID (`-low/-medium/-high/-xhigh`; list with `agy models`). Flags before `-i`. Auth is gcloud ADC (`AGY_ADC_AUTH=1` in ~/.zshrc). |
      | Grok, or anything else | pi | `["pi","--model","google-vertex-grok/xai/grok-4.20-reasoning"]` with the `task` field |
 
      Put the task in argv for claude and agy (leave `task` out of the JSON), and in `task` for pi.
@@ -93,12 +93,28 @@ Request: $ARGUMENTS
      - `claude-sonnet-5-5` for **implementation**: building a plan that already exists, ticket work with a clear spec, fixes, review follow-ups on {{OWNER}}'s own PRs, merge conflicts, doc and CLAUDE.md edits, investigations, decks.
      - **Plan, then build in the same agent:** a planning agent starts on Opus and is told to bring the plan to {{OWNER}} before building. When they approve the plan ("go ahead", "build it"), switch that agent to Sonnet before it implements, keeping its context, then relay their go-ahead verbatim. **How to switch:** `hc send` does not work for slash commands (pi delivers it as a tagged message the agent cannot run). Wait until the agent is idle, type the harness's model command with `hc keys`, one key per character (`space` for spaces), then press `enter` twice (the first only closes the autocomplete): `/model claude-sonnet-5-5` in Claude Code, `/model google-vertex-claude/<model>` in pi; for agy, check its `/` commands in the pane first. Confirm with `hc read <terminal> --lines 3`: the status bar must show the new model. If a ticket's request is just "work on it" with no planning step, start on Sonnet.
      - `claude-haiku-4-5@20251001` for purely mechanical work: renames, regenerating, bumps.
-     - Gemini 4, only when {{OWNER}} asks for Gemini or names one (the Claude rows stay the defaults). These run in **agy** (see the harness table above), with the thinking level in the model ID. **Default `-medium`** ({{OWNER}}: higher levels burn too many tokens). Use `-low` for mechanical work and Hydrogen. Use `-high` or `-xhigh` **only when {{OWNER}} explicitly asks** ("high", "think hard", "xhigh"), never on your own judgement. The level never carries over from the agent that asked; a relayed "using neon" means `-medium` unless the relay quotes {{OWNER}} asking for more:
+     - Gemini 4, only when {{OWNER}} asks for Gemini or names one (the Claude rows stay the defaults). These run in **agy** (see the harness table above), with the thinking level in the model ID (set it by the effort profile below):
        - `gemini-4-neon`: the Gemini pick for ticket work (complex coding, analysis), in place of Sonnet.
        - `gemini-4-carbon`: the Gemini pick for the hardest reasoning or design spikes, in place of Opus.
        - `gemini-4-hydrogen`: the Gemini pick for fast or mechanical work, in place of Haiku.
 
-     Say which model you chose and why.
+   - **Effort by profile** ({{OWNER}}'s rule; never rely on a harness's own default, which is often `high`). Pick the profile from the job, then the level from the model:
+
+     | Model | `default` (everyday, implementation, fixes, investigations) | `review` (PR reviews, delta reviews, audits, edge-case hunting) | `critical` (a review or change touching auth, payments, migrations, or a PR diff over 500 lines) |
+     |---|---|---|---|
+     | `gemini-4-neon` | `-low`; `-medium` for multi-step planning | `-high` | `-xhigh` |
+     | `gemini-4-carbon` | `-medium` | `-high` | `-high` (its cap) |
+     | `gemini-4-hydrogen` | `-low` | `-high` if it has one, else its top level | same as review |
+     | `claude-opus-*` (Claude Code) | `--effort medium` | `--effort high` | `--effort xhigh` (`max` if xhigh is refused) |
+     | `claude-sonnet-*` (Claude Code) | `--effort medium` | `--effort high` | `--effort high` (clamp) |
+     | `claude-haiku-*` | `--effort low` | `--effort high` | `--effort high` |
+     | pi models | `--thinking medium` | `--thinking high` | `--thinking xhigh` if the model supports it, else `high` |
+
+     - **Detect `critical`** before launching a review: `gh pr view <n> --json additions,deletions,files`. It is critical if additions + deletions > 500, or any path matches auth, authz, identity, jwt, session, payment, ach, wire, card, ledger, `migrations/` or `schema/*.schema`. Say which rule fired.
+     - **Overrides:** a level {{OWNER}} names ("low", "high", "think hard", "xhigh") always wins over the table. A relayed request gets the profile of its job, not the level of the agent that asked.
+     - Check each level exists before launching (`agy models` for Gemini). If one doesn't, clamp to the nearest supported level and say so.
+
+     Say which model, profile and effort level you chose and why.
    - When their message also contains instructions meant for the Hub (e.g. "send them to 2 new agents", "do X in space Y"), say in the context line which parts are for this agent and which the Hub has already handled, so the agent does not try to act on them.
    - The task is {{OWNER}}'s words **verbatim**, followed by a context line: PR URL, ticket ID, worktree path, branch, and "you are working in this worktree only". If {{OWNER}} gave a constraint, append it verbatim too, e.g. "don't push", "review only, post nothing to GitHub", or "come back to me with findings first".
    - A successful reply means the terminal exists, not that pi started. Run `hc get <terminal>` a few seconds later. If its state is `finished` or it shows an error, read it (`hc read <terminal> --lines 40`) and report.
