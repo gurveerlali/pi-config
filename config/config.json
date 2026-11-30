@@ -1,0 +1,156 @@
+{
+  "_doc": "agent-swap defaults (tracked). Put personal overrides in ~/.config/agent-swap/config.local.json; it is deep-merged over this file (objects merge, arrays and scalars replace).",
+  "default": "claude",
+  "harnesses": {
+    "claude": {
+      "bin": "claude",
+      "headless": [
+        "-p"
+      ],
+      "ephemeral": [
+        "--no-session-persistence"
+      ],
+      "readonly": [
+        "--permission-mode",
+        "plan"
+      ],
+      "write": [
+        "--permission-mode",
+        "acceptEdits"
+      ],
+      "instructions": "~/.claude/CLAUDE.md",
+      "skills": "~/.claude/skills",
+      "reads_shared_skills": false,
+      "prompts": "~/.claude/commands",
+      "mcp": "~/.claude.json",
+      "prompt_after_headless": false
+    },
+    "pi": {
+      "bin": "pi",
+      "headless": [
+        "-p"
+      ],
+      "ephemeral": [
+        "--no-session"
+      ],
+      "readonly": [
+        "--tools",
+        "read,grep,find,ls"
+      ],
+      "write": [],
+      "delegate_extra": [
+        "--append-system-prompt",
+        "You are running as a headless sub-agent delegated from another harness. Do not update personal working notes, do not drive terminal multiplexers or other agent sessions, and do not delegate further. Answer the brief and stop."
+      ],
+      "instructions": "~/.pi/agent/AGENTS.md",
+      "skills": "~/.pi/agent/skills",
+      "reads_shared_skills": true,
+      "prompts": "~/.pi/agent/prompts",
+      "mcp": "~/.pi/agent/mcp.json",
+      "prompt_after_headless": false
+    },
+    "agy": {
+      "bin": "agy",
+      "headless": [
+        "-p"
+      ],
+      "ephemeral": [],
+      "readonly": [
+        "--mode",
+        "plan"
+      ],
+      "write": [
+        "--mode",
+        "accept-edits"
+      ],
+      "instructions": "~/.gemini/AGENTS.md",
+      "skills": "~/.gemini/config/skills",
+      "reads_shared_skills": true,
+      "prompts": "~/.gemini/config/global_workflows",
+      "mcp": "~/.gemini/config/mcp_config.json",
+      "prompt_after_headless": true,
+      "env": {}
+    }
+  },
+  "tasks": {
+    "review": {
+      "harness": "claude",
+      "args": {
+        "claude": [
+          "--permission-mode",
+          "plan"
+        ],
+        "pi": [
+          "--tools",
+          "read,grep,find,ls,bash"
+        ],
+        "agy": [
+          "--mode",
+          "plan"
+        ]
+      },
+      "default_prompt": "Review the uncommitted changes in this repository (git diff HEAD) and any commits on this branch not yet on origin/main. Report correctness bugs, risky changes and missing tests, most important first. Do not edit files."
+    },
+    "plan": {
+      "harness": "claude",
+      "args": {
+        "claude": [
+          "--permission-mode",
+          "plan"
+        ],
+        "pi": [
+          "--tools",
+          "read,grep,find,ls"
+        ],
+        "agy": [
+          "--mode",
+          "plan"
+        ]
+      }
+    },
+    "edit": {
+      "harness": "pi",
+      "args": {
+        "claude": [
+          "--permission-mode",
+          "acceptEdits"
+        ],
+        "pi": [],
+        "agy": [
+          "--mode",
+          "accept-edits"
+        ]
+      }
+    },
+    "quick": {
+      "harness": "pi",
+      "args": {
+        "claude": [
+          "--effort",
+          "low"
+        ],
+        "pi": [
+          "--thinking",
+          "low"
+        ],
+        "agy": [
+          "--effort",
+          "low"
+        ]
+      }
+    }
+  },
+  "sync": {
+    "instructions_source": "~/.pi/agent/AGENTS.md",
+    "exclude_skills": [],
+    "exclude_prompts": [],
+    "protected_repos": [],
+    "pi_loads_project_claude_resources": false
+  },
+  "delegate": {
+    "max_depth": 1,
+    "unset_env": [],
+    "timeout_seconds": 900,
+    "log_dir": "~/.local/state/agent-swap/delegations"
+  }
+}
