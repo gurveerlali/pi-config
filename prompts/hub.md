@@ -105,12 +105,12 @@ Request: $ARGUMENTS
      | `gemini-4-neon` | `-low`; `-medium` for multi-step planning | `-high` | `-xhigh` |
      | `gemini-4-carbon` | `-medium` | `-high` | `-high` (its cap) |
      | `gemini-4-hydrogen` | `-low` | `-high` if it has one, else its top level | same as review |
-     | `claude-opus-*` (Claude Code) | `--effort medium` | `--effort high` | `--effort xhigh` (`max` if xhigh is refused) |
+     | `claude-opus-*` (Claude Code) | `--effort medium` | `--effort medium` | `--effort medium` ({{OWNER}}'s long-standing choice; higher only when asked) |
      | `claude-sonnet-*` (Claude Code) | `--effort medium` | `--effort high` | `--effort high` (clamp) |
      | `claude-haiku-*` | `--effort low` | `--effort high` | `--effort high` |
      | pi models | `--thinking medium` | `--thinking high` | `--thinking xhigh` if the model supports it, else `high` |
 
-     - **Detect `critical`** before launching a review: `gh pr view <n> --json additions,deletions,files`. It is critical if additions + deletions > 500, or any path matches auth, authz, identity, jwt, session, payment, ach, wire, card, ledger, `migrations/` or `schema/*.schema`. Say which rule fired.
+     - **Detect `critical`** before launching a review: `gh pr view <n> --json files` gives per-file additions and deletions. First drop every file matched by a `linguist-generated` pattern in the repo's `.gitattributes` (protos, sqlc output, migration SQL, OpenAPI specs, lock files): generated output never makes a PR critical. It is critical if the remaining hand-written additions + deletions > 500, or a remaining (source) path matches auth, authz, identity, jwt, session, payment, ach, wire, card, ledger or `schema/*.schema`. Say which rule fired.
      - **Overrides:** a level {{OWNER}} names ("low", "high", "think hard", "xhigh") always wins over the table. A relayed request gets the profile of its job, not the level of the agent that asked.
      - Check each level exists before launching (`agy models` for Gemini). If one doesn't, clamp to the nearest supported level and say so.
 
