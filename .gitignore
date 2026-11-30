@@ -23,3 +23,7 @@ __pycache__/
 # claude / agy backups
 claude/*.bak*
 agy/*.bak*
+
+# herdr-mods: generated typings and a compiled binary (rebuild: swiftc render-diagram.swift -o render-diagram in herdr-mods/dunce)
+herdr-mods/*/gpui-kit.d.ts
+herdr-mods/dunce/render-diagram
