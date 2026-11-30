@@ -1,0 +1,25 @@
+# Backstop: never commit credentials or runtime state from ~/.pi/agent (root-anchored so claude/bin etc. are not caught)
+auth*.json
+*-auth.json
+models-store.json
+trust.json
+*.bak*
+*.pi-config-tmp
+/notes/
+/sessions/
+/tmp*/
+/plans/
+/install/
+/bin/
+/git/
+/npm/
+/conductor/
+hub/attachments/
+hub/reading/
+hub/last-digest.json
+.DS_Store
+__pycache__/
+
+# claude / agy backups
+claude/*.bak*
+agy/*.bak*
