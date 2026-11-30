@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# agent: one launcher for claude, pi and agy. Config: ~/.config/agent-swap/config.json
+# Selection order: --harness/--claude/--pi/--agy > $AGENT_HARNESS > .harness file
+#   > pin in ~/.config/agent-swap/pins.json > task route (review|plan|edit|quick) > config default
+set -euo pipefail
+
+CONF_DIR="${AGENT_SWAP_CONFIG_DIR:-$HOME/.config/agent-swap}"
+CONF="$CONF_DIR/config.json"
+LOCAL_CONF="$CONF_DIR/config.local.json"
+PINS="$CONF_DIR/pins.json"
+TASKS=(review plan edit quick)
+
+die() { echo "agent: $*" >&2; exit 2; }
+command -v jq >/dev/null || die "jq is required"
+[[ -f "$CONF" ]] || die "missing config $CONF (run install.sh)"
+
+# effective config = config.json deep-merged with config.local.json (if present)
+if [[ -f "$LOCAL_CONF" ]]; then
+  CONF_JSON="$(jq -s '.[0] * .[1]' "$CONF" "$LOCAL_CONF")" || die "cannot merge $LOCAL_CONF"
+else
+  CONF_JSON="$(cat "$CONF")"
+fi
+cfg() { jq -r "$@" <<<"$CONF_JSON"; }
+expand() { local p="$1"; [[ "$p" == "~"* ]] && p="$HOME${p:1}"; printf '%s' "$p"; }
+harnesses() { cfg '.harnesses | keys_unsorted[]'; }
+is_harness() { cfg --arg h "$1" '.harnesses | has($h)' | grep -qx true; }
+hbin() { cfg --arg h "$1" '.harnesses[$h].bin'; }
+# harness_array <harness> <key>: prints one array element per line
+harr() { cfg --arg h "$1" --arg k "$2" '(.harnesses[$h][$k] // [])[]'; }
+installed() { command -v "$(hbin "$1")" >/dev/null 2>&1; }
+
+repo_root() { git rev-parse --show-toplevel 2>/dev/null || pwd -P; }
+
+is_protected() { # is_protected <dir>
+  local d="$1" pat
+  while IFS= read -r pat; do
+    pat="$(expand "$pat")"
+    # shellcheck disable=SC2053
+    [[ "$d" == $pat ]] && return 0
+  done < <(cfg '.sync.protected_repos[]?')
+  return 1
+}
+
+find_harness_file() { # walk from cwd up to the repo root (or /) looking for .harness
+  local d stop
+  d="$(pwd -P)"; stop="$(repo_root)"
+  while :; do
+    [[ -f "$d/.harness" ]] && { printf '%s' "$d/.harness"; return 0; }
+    [[ "$d" == "$stop" || "$d" == "/" ]] && return 1
+    d="$(dirname "$d")"
+  done
+}
+
+pin_for() { # pin_for <dir>: exact key first, then glob keys
+  [[ -f "$PINS" ]] || return 1
+  local d="$1" k v
+  v="$(jq -r --arg d "$d" '.[$d] // empty' "$PINS")"
+  [[ -n "$v" ]] && { printf '%s\t%s' "$v" "$d"; return 0; }
+  while IFS=$'\t' read -r k v; do
+    # shellcheck disable=SC2053
+    [[ "$d" == $(expand "$k") ]] && { printf '%s\t%s' "$v" "$k"; return 0; }
+  done < <(jq -r 'to_entries[] | select(.key | test("[*?]")) | "\(.key)\t\(.value)"' "$PINS")
+  return 1
+}
+
+# resolve <explicit> <task>: sets SEL and WHY
+resolve() {
+  local explicit="$1" task="$2" f v
+  if [[ -n "$explicit" ]]; then SEL="$explicit"; WHY="flag"; return; fi
+  if [[ -n "${AGENT_HARNESS:-}" ]]; then SEL="$AGENT_HARNESS"; WHY="env AGENT_HARNESS"; return; fi
+  if f="$(find_harness_file)"; then
+    SEL="$(tr -d '[:space:]' < "$f")"; WHY="file $f"; return
+  fi
+  if v="$(pin_for "$(repo_root)")"; then SEL="${v%%$'\t'*}"; WHY="pin ${v#*$'\t'} ($PINS)"; return; fi
+  if [[ -n "$task" ]]; then SEL="$(cfg --arg t "$task" '.tasks[$t].harness')"; WHY="task route '$task'"; return; fi
+  SEL="$(cfg '.default')"; WHY="global default"
+}
+
+version_of() { # version_of <harness>
+  local b; b="$(hbin "$1")"
+  if command -v "$b" >/dev/null 2>&1; then
+    "$b" --version 2>/dev/null | head -1 || echo "?"
+  else
+    echo "not installed"
+  fi
+}
+
+usage() {
+  cat <<EOF
+agent: launch claude, pi or agy with one command.
+
+Usage:
+  agent [--harness H | --claude | --pi | --agy] [harness args...] [prompt]
+  agent review|plan|edit|quick [harness args...] [prompt]   task routing
+  agent use <harness> [--clear]   pin this repo (.harness if gitignored, else pins.json)
+  agent which [task]              print the selected harness and why
+  agent status                    harness, versions, pins and sync state
+  agent sync [agent-sync args]    run agent-sync (dry run unless --apply)
+  agent delegate --to H "task"    run agent-delegate (headless sub-agent)
+  agent help                      this help
+
+Selection order: flag > \$AGENT_HARNESS > .harness (cwd up to repo root)
+  > pin in $PINS > task route > default ($(cfg '.default')).
+Harnesses: $(harnesses | tr '\n' ' ')
+Headless: pass -p, or pipe stdin/stdout; agent adds the harness's headless flag.
+Use 'agent -- <prompt>' when a prompt starts with a subcommand word.
+Config: $CONF (+ $LOCAL_CONF)
+EOF
+}
+
+cmd_use() {
+  local h="${1:-}" root
+  root="$(repo_root)"
+  if [[ "$h" == "--clear" || "${2:-}" == "--clear" ]]; then
+    [[ -f "$PINS" ]] && { jq --arg d "$root" 'del(.[$d])' "$PINS" > "$PINS.tmp" && mv "$PINS.tmp" "$PINS"; }
+    if [[ -f "$root/.harness" ]] && ! is_protected "$root"; then
+      mv "$root/.harness" "$root/.harness.removed.$(date +%s)"
+      echo "moved $root/.harness aside"
+    fi
+    echo "cleared pin for $root"; return
+  fi
+  [[ -n "$h" ]] || die "usage: agent use <$(harnesses | paste -sd'|' -)> [--clear]"
+  is_harness "$h" || die "unknown harness '$h'"
+  installed "$h" || echo "agent: warning: $h is not installed" >&2
+  local in_git=0
+  git -C "$root" rev-parse --git-dir >/dev/null 2>&1 && in_git=1
+  if ! is_protected "$root" && { [[ $in_git == 0 ]] || git -C "$root" check-ignore -q .harness; }; then
+    printf '%s\n' "$h" > "$root/.harness"
+    echo "wrote $root/.harness = $h"
+  else
+    [[ -f "$PINS" ]] || echo '{}' > "$PINS"
+    jq --arg d "$root" --arg h "$h" '.[$d] = $h' "$PINS" > "$PINS.tmp" && mv "$PINS.tmp" "$PINS"
+    if is_protected "$root"; then why="protected repo"; else why=".harness is not gitignored here"; fi
+    echo "pinned $root = $h in $PINS ($why, so nothing is written inside the repo)"
+  fi
+}
+
+cmd_status() {
+  local h
+  resolve "" ""
+  echo "Active harness: $SEL  ($WHY)"
+  echo "Repo/cwd:       $(repo_root)$(is_protected "$(repo_root)" && echo '  [protected]')"
+  echo
+  echo "Harnesses:"
+  while IFS= read -r h; do
+    printf '  %-7s %-10s %s\n' "$h" "$(hbin "$h")" "$(version_of "$h")"
+  done < <(harnesses)
+  echo
+  echo "Task routes:"
+  cfg '.tasks | to_entries[] | "  \(.key) -> \(.value.harness)"'
+  if [[ -f "$PINS" ]] && [[ "$(jq 'length' "$PINS")" != 0 ]]; then
+    echo; echo "Pins ($PINS):"; jq -r 'to_entries[] | "  \(.key) = \(.value)"' "$PINS"
+  fi
+  echo
+  if command -v agent-sync >/dev/null; then
+    agent-sync --summary || true
+  fi
+}
+
+# ---------- main ----------
+explicit=""; task=""; args=()
+
+# leading subcommands
+case "${1:-}" in
+  help|-h|--help) usage; exit 0 ;;
+  status) shift; cmd_status "$@"; exit 0 ;;
+  use) shift; cmd_use "$@"; exit 0 ;;
+  sync) shift; exec agent-sync "$@" ;;
+  delegate) shift; exec agent-delegate "$@" ;;
+  which) shift; resolve "" "${1:-}"; echo "$SEL	($WHY)"; exit 0 ;;
+esac
+
+# harness flags may appear anywhere before a bare --
+seen_dd=0
+while [[ $# -gt 0 ]]; do
+  a="$1"; shift
+  if [[ $seen_dd == 1 ]]; then args+=("$a"); continue; fi
+  case "$a" in
+    --harness) [[ $# -gt 0 ]] || die "--harness needs a value"; explicit="$1"; shift ;;
+    --harness=*) explicit="${a#--harness=}" ;;
+    --) seen_dd=1; args+=("$a") ;;
+    *)
+      if [[ "$a" == --* ]] && is_harness "${a#--}"; then explicit="${a#--}"
+      elif [[ ${#args[@]} == 0 && -z "$task" ]] && printf '%s\n' "${TASKS[@]}" | grep -qx -- "$a"; then task="$a"
+      else args+=("$a"); fi ;;
+  esac
+done
+# a leading -- only protects the prompt from subcommand parsing; harnesses still get it
+
+resolve "$explicit" "$task"
+is_harness "$SEL" || die "unknown harness '$SEL' (from $WHY). Known: $(harnesses | tr '\n' ' ')"
+BIN="$(hbin "$SEL")"
+command -v "$BIN" >/dev/null 2>&1 || die "$SEL ($BIN) is not installed (selected by $WHY)"
+
+final=()
+# task args for the chosen harness
+if [[ -n "$task" ]]; then
+  while IFS= read -r x; do final+=("$x"); done < <(cfg --arg t "$task" --arg h "$SEL" '(.tasks[$t].args[$h] // [])[]')
+fi
+
+# optionally let pi load the repo's .claude skills/commands (off by default)
+if [[ "$SEL" == pi && "$(cfg '.sync.pi_loads_project_claude_resources')" == true ]]; then
+  root="$(repo_root)"
+  [[ -d "$root/.claude/skills" ]] && final+=(--skill "$root/.claude/skills")
+  [[ -d "$root/.claude/commands" ]] && final+=(--prompt-template "$root/.claude/commands")
+fi
+
+# headless: explicit -p/--print, or stdin/stdout not a terminal
+headless=0
+for a in ${args[@]+"${args[@]}"}; do
+  [[ "$a" == "--" ]] && break
+  case "$a" in -p|--print|--prompt) headless=1 ;; esac
+done
+add_headless=0
+if [[ $headless == 0 && ( ! -t 0 || ! -t 1 ) ]]; then add_headless=1; headless=1; fi
+
+# default prompt for tasks that define one, when only flags (e.g. -p) were given
+if [[ -n "$task" ]]; then
+  dp="$(cfg --arg t "$task" '.tasks[$t].default_prompt // empty')"
+  only_flags=1
+  for a in ${args[@]+"${args[@]}"}; do [[ "$a" == -* ]] || only_flags=0; done
+  [[ -n "$dp" && $only_flags == 1 ]] && args+=("$dp")
+fi
+
+hflags=()
+if [[ $add_headless == 1 ]]; then
+  while IFS= read -r x; do hflags+=("$x"); done < <(harr "$SEL" headless)
+fi
+n=${#args[@]}
+if [[ ${#hflags[@]} -gt 0 && "$(cfg --arg h "$SEL" '.harnesses[$h].prompt_after_headless // false')" == true ]]; then
+  # e.g. agy: -p takes the prompt as its value, so it must sit right before the prompt.
+  # The prompt is the last arg when it is not a flag and does not look like a flag's value.
+  last=""; rest=(${args[@]+"${args[@]}"})
+  if [[ $n -gt 0 && "${args[$((n-1))]}" != -* ]] && { [[ $n == 1 ]] || [[ "${args[$((n-2))]}" != -* ]] || [[ "${args[$((n-1))]}" == *" "* ]]; }; then
+    last="${args[$((n-1))]}"; rest=("${args[@]:0:$((n-1))}")
+  fi
+  if [[ ! -t 0 ]]; then
+    stdin_text="$(cat)"
+    if [[ -z "$last" ]]; then last="$stdin_text"
+    elif [[ -n "$stdin_text" ]]; then last="$last"$'\n\n<stdin>\n'"$stdin_text"$'\n</stdin>'; fi
+  fi
+  [[ -n "$last" ]] || die "$SEL headless needs a prompt (put it last, or pipe it on stdin)"
+  final+=(${rest[@]+"${rest[@]}"} "${hflags[@]}" "$last")
+else
+  final+=(${hflags[@]+"${hflags[@]}"} ${args[@]+"${args[@]}"})
+fi
+
+export AGENT_HARNESS_ACTIVE="$SEL"
+# per-harness env from config (e.g. agy: AGY_ADC_AUTH=1)
+while IFS=$'\t' read -r k v; do [[ -n "$k" ]] && export "$k=$v"; done < <(cfg --arg h "$SEL" '(.harnesses[$h].env // {}) | to_entries[] | "\(.key)\t\(.value)"')
+if [[ -n "${AGENT_SWAP_DRY_RUN:-}" ]]; then
+  printf 'harness=%s why=%s headless=%s\nexec:' "$SEL" "$WHY" "$headless"
+  printf ' %q' "$BIN" ${final[@]+"${final[@]}"}; echo
+  exit 0
+fi
+exec "$BIN" ${final[@]+"${final[@]}"}
