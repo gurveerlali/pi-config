@@ -227,6 +227,7 @@ core claude/bin/pi-statusline.py "$HOME/.claude/bin/pi-statusline.py"
 
 # Antigravity (agy)
 ovl agy/settings.json "$HOME/.gemini/antigravity-cli/settings.json"
+core agy/bin/pi-statusline.py "$HOME/.gemini/antigravity-cli/bin/pi-statusline.py"
 
 # Herdr app: config only (no sockets, telemetry, data, view/window state). The generic mods written for this setup are in
 # the core (herdr-mods/); Herdr's shipped mods, personal clones, themes and layouts live in the overlay.
