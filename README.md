@@ -65,7 +65,7 @@ Built in: `{{HOME}}`, `{{REPO_NAME}}` (basename of `REPO_ROOT`), `{{REPO_DIR}}` 
 | `AGENTS.md` + overlay `AGENTS.d/*.md` | `~/.pi/agent/AGENTS.md` | rendered |
 | `prompts/hub.md`, `prompts/tidy.md` | `~/.pi/agent/prompts/…` | rendered |
 | `extensions/notes.ts` | `~/.pi/agent/extensions/notes.ts` | rendered |
-| `skills/tidy`, `skills/linear-project-graph` | `~/.pi/agent/skills/…` | rendered directories |
+| `skills/tidy`, `skills/linear-project-graph`, `skills/project-burndown` | `~/.pi/agent/skills/…` | rendered directories |
 | `skills/tla-spec-review` | `~/.pi/agent/skills/…` | linked directory |
 | `herdr-mods/{dunce,reviews,wtsearch}` | `~/.config/herdr-app/mods/<mod>` | rendered (`dunce`, `reviews`) or linked (`wtsearch`). `reviews` is skipped while `PR_REVIEWER` is empty |
 | `claude/themes`, `claude/bin/pi-statusline.py` | `~/.claude/…` | linked |
