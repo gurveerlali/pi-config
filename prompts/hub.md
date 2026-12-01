@@ -143,6 +143,7 @@ A space whose worktree path is listed in `~/.pi/agent/hub/archived-worktrees.txt
 - **Member:** a space's terminal carries `herdr.group=<parent name>`. The sidebar nests it under the parent instead of under `{{REPO_NAME}}`. Name and tag it by the normal Label rules. In Space order, keep members directly under their parent, sorted by the same blocks (PR ascending, ENG, REV, TSK).
 - **New work for a group:** when {{OWNER}} starts work from a group's parent agent or says it belongs to a group, also run `hc label <terminal> herdr.group=<parent name>` on the new space's agent.
 - Remove a member with `hc label <terminal> herdr.group=`.
+- **Burndown (project hubs):** a hub with a living Linear board ticket keeps its `## Burndown` section current: refresh it once a day (with the digest or first board of the day) and after each merge in the group. Use the `project-burndown` skill; it also covers setting up a new project.
 
 ## Space order
 

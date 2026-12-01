@@ -216,6 +216,7 @@ core extensions/notes.ts "$PI_DIR/extensions/notes.ts"
 ovl extensions/herdr-agent-state.ts "$PI_DIR/extensions/herdr-agent-state.ts"   # managed by herdr; snapshot kept in the overlay
 core skills/tidy "$PI_DIR/skills/tidy"
 core skills/tla-spec-review "$PI_DIR/skills/tla-spec-review"
+core skills/project-burndown "$PI_DIR/skills/project-burndown"
 if grep -Eq '^LINEAR_WORKSPACE="?[^" #]' "$CONFIG"; then core skills/linear-project-graph "$PI_DIR/skills/linear-project-graph"
 else say skip "linear-project-graph skill (LINEAR_WORKSPACE is empty in config.env)"; fi
 
