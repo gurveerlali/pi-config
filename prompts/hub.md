@@ -88,12 +88,15 @@ Request: $ARGUMENTS
 
    - It prints `{ "space", "tab", "terminal" }`. Then run `hc label <terminal> herdr.kind=<tag>` and re-order (see Space order).
    - The model, unless {{OWNER}} names one (their choice always wins):
-     - **Plan on Opus, implement on Sonnet.**
-     - `claude-opus-5-5` for **planning**: any request to plan, scope or design before building ("formulate an implementation plan", "bring me a plan", a ticket that needs scoping, project leads, design or architecture spikes), and for reviews of a PR (matching the code-review skill's judgment model).
-     - `claude-sonnet-5-5` for **implementation**: building a plan that already exists, ticket work with a clear spec, fixes, review follow-ups on {{OWNER}}'s own PRs, merge conflicts, doc and CLAUDE.md edits, investigations, decks.
+     - **{{OWNER}}'s flow: plan on Opus, implement on Sonnet, review others on Neon first and Opus for deltas, handle comments on their own PRs on Opus.**
+     - `claude-opus-5-5` for **planning**: any request to plan, scope or design before building ("formulate an implementation plan", "bring me a plan", a ticket that needs scoping, project leads, design or architecture spikes).
+     - `claude-opus-5-5` for **handling review comments on {{OWNER}}'s own PRs**: reading, judging, replying to and addressing reviewer threads ("address the comments", "handle the review").
+     - `gemini-4-neon-medium` in agy for a **first review of someone else's PR** ("review this", "start a review", or "gemini" with no model named).
+     - `claude-opus-5-5` for a **delta / re-review** of a PR already reviewed: open it as a new tab in that PR's space (same worktree; fast-forward or move the review branch to the PR head first), and give it the prior review's ID and commit, the new head, and the code-review skill's delta mode.
+     - `claude-sonnet-5-5` for **implementation**: building a plan that already exists, ticket work with a clear spec, fixes, merge conflicts, doc and CLAUDE.md edits, investigations, decks.
      - **Plan, then build in the same agent:** a planning agent starts on Opus and is told to bring the plan to {{OWNER}} before building. When they approve the plan ("go ahead", "build it"), switch that agent to Sonnet before it implements, keeping its context, then relay their go-ahead verbatim. **How to switch:** `hc send` does not work for slash commands (pi delivers it as a tagged message the agent cannot run). Wait until the agent is idle, type the harness's model command with `hc keys`, one key per character (`space` for spaces), then press `enter` twice (the first only closes the autocomplete): `/model claude-sonnet-5-5` in Claude Code, `/model google-vertex-claude/<model>` in pi; for agy, check its `/` commands in the pane first. Confirm with `hc read <terminal> --lines 3`: the status bar must show the new model. If a ticket's request is just "work on it" with no planning step, start on Sonnet.
      - `claude-haiku-4-5@20251001` for purely mechanical work: renames, regenerating, bumps.
-     - Gemini 4, only when {{OWNER}} asks for Gemini or names one (the Claude rows stay the defaults). These run in **agy** (see the harness table above), with the thinking level in the model ID (set it by the effort profile below):
+     - Other Gemini 4 work (beyond first reviews), only when {{OWNER}} asks for Gemini or names one (the Claude rows stay the defaults). These run in **agy** (see the harness table above), with the thinking level in the model ID (set it by the effort profile below):
        - `gemini-4-neon`: the Gemini pick for ticket work (complex coding, analysis), in place of Sonnet.
        - `gemini-4-carbon`: the Gemini pick for the hardest reasoning or design spikes, in place of Opus.
        - `gemini-4-hydrogen`: the Gemini pick for fast or mechanical work, in place of Haiku.
@@ -102,7 +105,7 @@ Request: $ARGUMENTS
 
      | Model | `default` (everyday, implementation, fixes, investigations) | `review` (PR reviews, delta reviews, audits, edge-case hunting) | `critical` (a review or change touching auth, payments, migrations, or a PR diff over 500 lines) |
      |---|---|---|---|
-     | `gemini-4-neon` | `-low`; `-medium` for multi-step planning | `-high` | `-xhigh` |
+     | `gemini-4-neon` | `-medium` | `-medium` | `-medium` ({{OWNER}}'s choice; higher only when asked) |
      | `gemini-4-carbon` | `-medium` | `-high` | `-high` (its cap) |
      | `gemini-4-hydrogen` | `-low` | `-high` if it has one, else its top level | same as review |
      | `claude-opus-*` (Claude Code) | `--effort medium` | `--effort medium` | `--effort medium` ({{OWNER}}'s long-standing choice; higher only when asked) |
