@@ -37,6 +37,11 @@ These rules apply when working in `{{REPO_ROOT}}` or any of its worktrees. Setti
 
 - Always fill in the repo's PR template (`.github/PULL_REQUEST_TEMPLATE.md`) when it has one. Never replace it with a free-form description.
 - For any UI change, include before/after screenshots (or a video) in the PR, normally under Test plan.
+- **Review decisions are mine.** Anything needing a decision for reviews runs by me:
+  - Tell me as soon as a review lands on a PR you own or work on (Maximus, Gemini, Codex or a human).
+  - Fix purely mechanical findings (missing test, typo, lint) directly.
+  - For a finding that offers options, changes behaviour or is a judgement call, present the options with your recommendation and wait for my answer before changing code. Picking one of a reviewer's options yourself counts as a decision.
+  - Say which findings you think are invalid, and why, before replying on the PR.
 
 ## Hub (Herdr app)
 
