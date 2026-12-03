@@ -12,7 +12,7 @@ Built and tested on macOS with iTerm2 and herdr 0.9.3.
 ## Install
 
 ```bash
-git clone https://github.com/gurveerlali/herdr ~/herdr && cd ~/herdr
+git clone https://github.com/gurveerlali/pi-config ~/pi-config && cd ~/pi-config/herdr
 
 # md-viewer
 brew install glow                          # renderer (optional; falls back to mdcat, bat, cat)
@@ -29,7 +29,7 @@ herdr plugin link worktree-search/plugin
 ```
 
 The plugins are also installable straight from GitHub, e.g.
-`herdr plugin install gurveerlali/herdr/worktree-search/plugin`. The md-viewer plugin also needs the
+`herdr plugin install gurveerlali/pi-config/herdr/worktree-search/plugin`. The md-viewer plugin also needs the
 `bin/` scripts above.
 
 ## License

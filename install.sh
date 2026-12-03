@@ -260,7 +260,7 @@ ovl_children herdr-app/mods "$HOME/.config/herdr-app/mods"   # Herdr's shipped m
 ovl herdr-app/themes "$HOME/.config/herdr-app/themes"
 ovl herdr-app/layouts "$HOME/.config/herdr-app/layouts"
 
-# Shared agent skills (agent-swap owns delegate and plan-handoff). Third-party snapshots live in the overlay.
+# Shared agent skills (agent-swap/ in this repo owns delegate and plan-handoff). Third-party snapshots live in the overlay.
 ovl agents-skills/issue-graph "$HOME/.agents/skills/issue-graph"
 ovl agents-skills/herdr "$HOME/.agents/skills/herdr"
 ovl agents-skills/find-skills "$HOME/.agents/skills/find-skills"
