@@ -27,9 +27,9 @@ One front door for the coding-agent CLIs on your machine: **Claude Code** (`clau
 ## Install
 
 ```bash
-git clone git@github.com:gurveerlali/agent-swap.git ~/agent-swap   # any location works
-~/agent-swap/install.sh --dry-run   # optional: see what it would do
-~/agent-swap/install.sh
+git clone git@github.com:gurveerlali/pi-config.git ~/pi-config   # any location works
+~/pi-config/agent-swap/install.sh --dry-run   # optional: see what it would do
+~/pi-config/agent-swap/install.sh
 agent status
 agent sync            # dry run: what it would link/create
 agent sync --apply    # do it
@@ -54,7 +54,7 @@ How `install.sh` behaves:
 ## Uninstall
 
 ```bash
-~/agent-swap/install.sh --uninstall
+~/pi-config/agent-swap/install.sh --uninstall
 ```
 
 It removes only the links that point into this repo. It keeps:

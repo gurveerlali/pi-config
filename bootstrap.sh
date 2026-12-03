@@ -120,14 +120,10 @@ else
   # shellcheck disable=SC1090
   set -a; source "$OVERLAY/config.env"; set +a
 fi
-MAIN_REPO="${MAIN_REPO:-}"; REPO_ROOT="$(expand "${REPO_ROOT:-}")"; AGENT_SWAP_REPO="${AGENT_SWAP_REPO:-}"; POST_CLONE_CMD="${POST_CLONE_CMD:-}"
+MAIN_REPO="${MAIN_REPO:-}"; REPO_ROOT="$(expand "${REPO_ROOT:-}")"; POST_CLONE_CMD="${POST_CLONE_CMD:-}"
 
-step "agent-swap (optional: shares AGENTS.md and skills across Claude Code, pi and agy)"
-if [[ -n "$AGENT_SWAP_REPO" ]]; then
-  AGENT_SWAP_DIR="${AGENT_SWAP_DIR:-$HOME/agent-swap}"
-  clone "$AGENT_SWAP_REPO" "$AGENT_SWAP_DIR"
-  [[ -x "$AGENT_SWAP_DIR/install.sh" ]] && run "agent-swap install.sh" "$AGENT_SWAP_DIR/install.sh"
-else note "AGENT_SWAP_REPO not set in config.env; skipped"; fi
+step "agent-swap (shares AGENTS.md and skills across Claude Code, pi and agy; lives in this repo under agent-swap/)"
+[[ -x "$REPO/agent-swap/install.sh" ]] && run "agent-swap install.sh" "$REPO/agent-swap/install.sh" || note "agent-swap/install.sh missing; skipped"
 
 step "Shell: oh-my-zsh, ~/.zshrc, env"
 if [[ -d "$HOME/.oh-my-zsh" || ! -f "$OVERLAY/zshrc" ]]; then note "ok: oh-my-zsh (or the overlay has no zshrc, so not needed)"
@@ -152,7 +148,7 @@ step "Links (install.sh --force: renders and links; anything replaced is backed 
 run "pi-config install.sh" env PI_CONFIG_OVERLAY="$OVERLAY" "$REPO/install.sh" --force
 
 step "agent-sync --apply (share AGENTS.md and skills with Claude Code and agy)"
-if have agent-sync; then run "agent-sync --apply" agent-sync --apply; else note "agent-sync not on PATH (agent-swap not installed?); skipped"; fi
+if have agent-sync; then run "agent-sync --apply" agent-sync --apply; else note "agent-sync not on PATH (run agent-swap/install.sh); skipped"; fi
 
 step "Main repo"
 if [[ -n "$MAIN_REPO" && -n "$REPO_ROOT" ]]; then
