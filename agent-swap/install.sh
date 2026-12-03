@@ -18,6 +18,7 @@ links=(
   "$REPO/bin/agent|$BIN_DIR/agent"
   "$REPO/bin/agent-sync|$BIN_DIR/agent-sync"
   "$REPO/bin/agent-delegate|$BIN_DIR/agent-delegate"
+  "$REPO/bin/agent-bench|$BIN_DIR/agent-bench"
   "$REPO/config/config.json|$CONF_DIR/config.json"
   "$REPO/skills/delegate|$SKILL_DIR/delegate"
   "$REPO/skills/plan-handoff|$SKILL_DIR/plan-handoff"
