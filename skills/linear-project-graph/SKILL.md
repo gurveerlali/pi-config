@@ -8,7 +8,7 @@ description: Use when {{OWNER}} asks to run issue-graph on a Linear project, map
 Read-only. `issue-graph` is installed globally. Linear login is a Keychain session; ALWAYS run Linear commands with `env -u LINEAR_API_KEY -u LINEAR_ACCESS_TOKEN` (the shell's key overrides the login and fails with AUTHENTICATION).
 
 ## Quick launch (no analysis)
-`~/.pi/agent/skills/linear-project-graph/ig-project.sh <name>` (alias `ig-project <name>`), where `<name>` is a key from `~/.config/pi-config/linear-projects.txt` (`name|project-uuid` per line). Captures and opens the dashboard; HTML and report go to `~/.issue-graph/out/<slug>/`. Exit code 1 from issue-graph just means partial coverage. Unknown project: pass the UUID (get it from `linear_list_projects`) or add a line to `linear-projects.txt`.
+`~/.agents/skills/linear-project-graph/ig-project.sh <name>` (alias `ig-project <name>`), where `<name>` is a key from `~/.config/pi-config/linear-projects.txt` (`name|project-uuid` per line). Captures and opens the dashboard; HTML and report go to `~/.issue-graph/out/<slug>/`. Exit code 1 from issue-graph just means partial coverage. Unknown project: pass the UUID (get it from `linear_list_projects`) or add a line to `linear-projects.txt`.
 
 ## Full report
 Work in `~/.issue-graph/out/<slug>/` (never in a repo). Don't leave `<project>.json`-style dumps elsewhere.
