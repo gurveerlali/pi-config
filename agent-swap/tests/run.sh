@@ -122,5 +122,72 @@ inst --uninstall >/dev/null
 [[ ! -e "$I/.local/bin/agent" && -L "$I/.agents/skills/other" && -f "$I/.config/agent-swap/config.local.json" ]] \
   && pass=$((pass+1)) || { fail=$((fail+1)); echo "FAIL uninstall removed the wrong things"; }
 
+# --- agent-bench: synthetic pi / Claude Code / agy logs, known prices
+B="$T/bench"; W="$B/w"; mkdir -p "$W"
+python3 -I - "$B" "$W" <<'PY'
+import json, os, sqlite3, sys, datetime as dt
+B, W = sys.argv[1], sys.argv[2]
+for d in ("acme", "acme-eng-1-x", "acme-bob-pr10", "acme-bob-pr11", "acme-carol-pr20", "misc"):
+    os.makedirs(f"{W}/{d}", exist_ok=True)
+def pi_session(path, cwd, ts, model, usage, level="medium"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(json.dumps({"type": "session", "cwd": cwd, "timestamp": ts}) + "\n")
+        f.write(json.dumps({"type": "thinking_level_change", "thinkingLevel": level, "timestamp": ts}) + "\n")
+        f.write(json.dumps({"type": "message", "timestamp": ts, "message": {"role": "user", "content": "SECRET-PROMPT-TEXT"}}) + "\n")
+        f.write(json.dumps({"type": "message", "timestamp": ts, "message": {"role": "assistant", "model": model,
+                 "content": [{"type": "text", "text": "SECRET-REPLY-TEXT"}], "usage": usage}}) + "\n")
+u = lambda **k: {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, **k}
+pi_session(f"{B}/pi/a/1.jsonl", f"{W}/acme-bob-pr10", "2026-11-01T12:00:00Z", "claude-opus-5-5", u(cacheRead=1_000_000, output=100_000))  # $2.20
+pi_session(f"{B}/pi/b/2.jsonl", f"{W}/acme-bob-pr11", "2026-11-02T12:00:00Z", "claude-opus-5-5", u(output=200_000), "high")             # $4.00
+pi_session(f"{B}/pi/subagent-3.jsonl", f"{W}/acme-bob-pr11/sub", "2026-11-02T13:00:00Z", "claude-opus-5-5", u(output=50_000))        # $1.00
+pi_session(f"{B}/pi/c/4.jsonl", f"{W}/misc", "2026-11-03T12:00:00Z", "mystery-1", u(output=10))
+pi_session(f"{B}/pi/d/5.jsonl", f"{W}/acme", "2026-11-03T12:00:00Z", "claude-sonnet-5-5", u(input=1_000_000))                          # coord $2.00
+os.makedirs(f"{B}/claude/p")
+line = {"type": "assistant", "requestId": "req_1", "cwd": f"{W}/acme-carol-pr20", "timestamp": "2026-11-28T12:00:00Z",
+        "message": {"model": "claude-opus-5-5", "content": [{"type": "text", "text": "SECRET-REPLY-TEXT"}],
+                    "usage": {"input_tokens": 0, "output_tokens": 100_000, "cache_read_input_tokens": 0,
+                              "cache_creation_input_tokens": 200_000,
+                              "cache_creation": {"ephemeral_5m_input_tokens": 200_000, "ephemeral_1h_input_tokens": 0}}}}
+with open(f"{B}/claude/p/s.jsonl", "w") as f:   # same requestId twice: counted once -> $3.00
+    f.write(json.dumps(line) + "\n" + json.dumps(line) + "\n")
+def vi(n):
+    out = bytearray()
+    while True:
+        b, n = n & 0x7F, n >> 7
+        out.append(b | (0x80 if n else 0))
+        if not n: return bytes(out)
+fv = lambda f, v: vi(f << 3) + vi(v)
+fb = lambda f, b: vi(f << 3 | 2) + vi(len(b)) + b
+os.makedirs(f"{B}/agy")
+c = sqlite3.connect(f"{B}/agy/conv.db")
+c.executescript("create table trajectory_metadata_blob(id text, data blob); create table steps(idx integer, metadata blob);"
+                "create table gen_metadata(idx integer, data blob, size integer)")
+c.execute("insert into trajectory_metadata_blob values('main', ?)", (fb(1, fb(1, f"file://{W}/acme-carol-pr20".encode())),))
+c.execute("insert into steps values(0, ?)", (fb(1, fv(1, int(dt.datetime(2026, 11, 28, 12).timestamp()))),))
+usage = fv(1, 1427) + fv(2, 1_000_000) + fv(3, 100_000) + fv(5, 1_000_000) + fv(9, 60_000) + fv(10, 40_000)
+c.execute("insert into gen_metadata values(0, ?, 0)", (fb(1, fv(3, 1427) + fb(4, usage) + fb(7, b"gemini-4-neon") + fb(8, b"Gemini 4 Neon (High)")),))  # $4.65
+c.commit()
+PY
+bench() { agent-bench --no-gh --split 2026-11-27 --pi-dir "$B/pi" --claude-dir "$B/claude" --agy-dir "$B/agy" --out "$B/out" "$@" 2>&1; }
+out="$(bench)"
+check "bench runs"        "wrote $B/out/report.md"               "$out"
+units="$(cat "$B/out/units.csv")"
+check "bench pi pricing"  "before,review,pr10,2.2000"            "$units"
+check "bench subagent"    "before,review,pr11,5.0000"            "$units"
+check "bench coord"       "before,coord,2026-11-03,2.0000"       "$units"
+check "bench dedupe+agy"  "after,review,pr20,7.6500,0.0000,3.0000,4.6500" "$units"
+rep="$(cat "$B/out/report.md")"
+check "bench pairs"       '| pr20 | $3.00 (1) | $4.65 (1) |'    "$rep"
+check "bench cf median"   'would have cost **$3.60**'            "$rep"
+check "bench unpriced"    "mystery-1"                            "$rep"
+check "bench level pi"    "| before | pi | claude-opus-5-5 | high | 1 | \$4.00 |" "$rep"
+check "bench level agy"   "| after | agy | gemini-4-neon | high | 1 | \$4.65 |"    "$rep"
+check "bench level cc"    "| after | claude | claude-opus-5-5 | default | 1 | \$3.00 |" "$rep"
+check "bench chart"       "<svg"                                 "$(cat "$B/out/chart.svg")"
+check "bench no content"  "0"                                    "$(grep -rc SECRET "$B/out" | awk -F: '{s+=$2} END {print s}')"
+bench --redact >/dev/null
+check "bench redact"      "0"                                    "$(grep -c 'pr20\|pr10' "$B/out/units.csv" "$B/out/report.md" | awk -F: '{s+=$2} END {print s}')"
+
 echo; echo "passed: $pass  failed: $fail"
 [[ $fail == 0 ]]

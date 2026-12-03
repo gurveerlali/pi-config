@@ -5,6 +5,7 @@ One front door for the coding-agent CLIs on your machine: **Claude Code** (`clau
 - **`agent`** starts the right harness for the task or repo, with your args passed through unchanged.
 - **`agent-sync`** keeps one set of global instructions, plus your skills, prompts and MCP servers, visible to every harness. It is additive: it never overwrites or deletes.
 - **`agent-delegate`** runs another harness headless as a sub-agent and prints its answer, e.g. for a second opinion or an independent review.
+- **`agent-bench`** reads your local pi, Claude Code and agy logs and compares token spend per unit of work before and after you started switching harnesses.
 - Two skills teach your agents to use these: **`delegate`** and **`plan-handoff`**.
 
 ```
@@ -39,7 +40,7 @@ What `install.sh` touches. It creates only symlinks back into the clone, so `git
 
 | Path | What |
 |---|---|
-| `~/.local/bin/agent`, `agent-sync`, `agent-delegate` | the commands |
+| `~/.local/bin/agent`, `agent-sync`, `agent-delegate`, `agent-bench` | the commands |
 | `~/.config/agent-swap/config.json` | tracked defaults (`config/config.json`) |
 | `~/.config/agent-swap/config.local.json` | **your** overrides; created once, never tracked, never overwritten |
 | `~/.agents/skills/delegate`, `~/.agents/skills/plan-handoff` | the skills (pi and agy read this dir; `agent sync --apply` links them into `~/.claude/skills` for Claude) |
@@ -175,6 +176,38 @@ agent-delegate --to claude --dry-run "..."                                 # pri
 - Read-only by default: Claude `--permission-mode plan`, pi read-only tools, agy `--mode plan`. Add `--write` to allow edits.
 - No saved session. Timeout from `delegate.timeout_seconds`. Nested delegation is blocked (`delegate.max_depth`).
 - The sub-agent's answer goes to stdout. A transcript is saved under `~/.local/state/agent-swap/delegations/`, so don't put secrets in briefs.
+
+## `agent-bench`
+
+Benchmarks token spend per unit of work: a baseline period (one harness, before you started switching) against the period after it. It reads only usage and metadata fields from your local logs, and nothing leaves your machine.
+
+```bash
+agent-bench                          # "after" starts the day you installed agent-swap
+agent-bench --split 2026-11-27       # first day of the "after" period
+agent-bench --redact                 # hash worktree names and PR numbers before sharing
+agent-bench --fetch-prices           # refresh config/prices.json from Google's billing catalog
+```
+
+It writes `report.md`, `chart.svg`, `units.csv` and `turns_summary.csv` to `~/.local/state/agent-swap/bench/<date>/` (change with `--out`).
+
+**Sources**
+| Harness | Read from | Notes |
+|---|---|---|
+| pi | `~/.pi/agent/sessions/**/*.jsonl` | Includes subagent sessions. |
+| Claude Code | `~/.claude/projects/**/*.jsonl` | Deduplicated by request. |
+| agy | `~/.gemini/antigravity-cli/conversations/*.db` | Usage is decoded from protobuf: field 2 is uncached input, 5 cache read, 3 output. The mapping is inferred from the data; turn-by-turn totals are self-consistent and match pi's Gemini token mix. |
+
+**Units of work** come from each session's working directory:
+- **Reviews:** worktrees named `<repo>-<login>-prNNNN`, `<repo>-review-prNNNN`, `<repo>-pr-NNNN` or `<repo>-<login>-NNNN`.
+- **Authored work:** worktrees whose name contains a ticket key (`--ticket-prefix`, default `eng`). With `gh` available, only tickets with a merged PR are counted.
+- **Coordination:** sessions in the repo root itself, counted per active day.
+- **Other:** everything else; reported, but not in the headline.
+
+Repo roots are detected automatically (a directory with 3 or more `<name>-*` sibling worktrees). If your worktrees are named differently, pass `--map rules.json` with a list of `[regex, kind, key-template]` rules.
+
+**Model and thinking level:** the report also splits spend by model and thinking level (pi's thinking level, Claude Code's effort, agy's model level). For Gemini it compares low, medium and high per call and per unit of work. It also estimates what the extra thinking cost on its own, so the harness doesn't get credit or blame for a model choice.
+
+**Method:** cost is list price per token (`config/prices.json`: Vertex AI global endpoint from the Cloud Billing Catalog, plus Haiku at Anthropic first-party list price). The counterfactual prices each after-period unit at the baseline median for its kind, with a 90% bootstrap interval. The report splits after-period units into those where another harness did work and those still done only in the baseline harness. The second group is a control for drift between periods. Caveats (window size, model mix, list vs negotiated prices, unmeasured quality) are printed in every report.
 
 ## Skills
 

@@ -1,0 +1,1073 @@
+#!/usr/bin/env python3
+"""agent-bench: token spend per unit of work across pi, Claude Code and agy logs.
+
+Compares a baseline period (before --split, typically single-harness) with the period
+after it, per unit of work (reviewed PR, merged authored PR, coordination day), and models
+the counterfactual "after-period work done at baseline cost". Reads only usage and
+metadata fields from local logs; no message content is read into any output, and nothing
+is sent anywhere (except --fetch-prices, which only asks Google's public price catalog).
+
+Usage: agent-bench [--split YYYY-MM-DD] [--out DIR] [--no-gh] [--redact] ...
+       agent-bench --fetch-prices
+"""
+import argparse, bisect, collections, csv, datetime as dt, glob, hashlib, json, math, os
+import random, re, sqlite3, statistics, subprocess, sys
+
+HOME = os.path.expanduser("~")
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+CONF_DIR = os.environ.get("AGENT_SWAP_CONFIG_DIR", os.path.join(HOME, ".config/agent-swap"))
+KINDS = ("review", "authored", "coord")
+KIND_LABEL = {"review": "per reviewed PR", "authored": "per merged authored PR",
+              "coord": "per coordination day", "other": "other"}
+
+
+def log(*a):
+    print("agent-bench:", *a, file=sys.stderr)
+
+
+# ---------------------------------------------------------------- turns
+Turn = collections.namedtuple("Turn", "ts harness model cwd session inp out cr cw5 cw1h level", defaults=("?",))
+
+
+def local_dt(iso):
+    try:
+        return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone()
+    except (ValueError, AttributeError):
+        return None
+
+
+def read_pi(root):
+    """pi session JSONL: assistant messages carry usage; the header line carries cwd.
+    usage.output already includes reasoning (totalTokens = input + output)."""
+    for path in glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True):
+        cwd, sess, level = "", os.path.basename(path), "?"
+        try:
+            fh = open(path, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                if '"usage"' not in line and '"session"' not in line and "thinking_level_change" not in line:  # cheap pre-filter
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") == "session":
+                    cwd = d.get("cwd") or cwd
+                    continue
+                if d.get("type") == "thinking_level_change":
+                    level = d.get("thinkingLevel") or level
+                    continue
+                m = d.get("message") if d.get("type") == "message" else None
+                if not m or m.get("role") != "assistant" or not m.get("usage"):
+                    continue
+                u, ts = m["usage"], local_dt(d.get("timestamp"))
+                if ts is None:
+                    continue
+                cw1h = u.get("cacheWrite1h") or 0
+                # cacheWrite1h is assumed to be a subset of cacheWrite (always 0 in observed logs).
+                cw5 = max((u.get("cacheWrite") or 0) - cw1h, 0)
+                yield Turn(ts, "pi", m.get("model") or "?", cwd, sess, u.get("input") or 0,
+                           u.get("output") or 0, u.get("cacheRead") or 0, cw5, cw1h, level)
+
+
+def read_claude(root):
+    """Claude Code project JSONL. One API request is written as several lines; dedupe on requestId."""
+    seen = set()
+    for path in glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True):
+        try:
+            fh = open(path, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                if '"usage"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") != "assistant":
+                    continue
+                m = d.get("message") or {}
+                u = m.get("usage")
+                rid = d.get("requestId") or m.get("id")
+                if not u or not rid or rid in seen or m.get("model") == "<synthetic>":
+                    continue
+                seen.add(rid)
+                ts = local_dt(d.get("timestamp"))
+                if ts is None:
+                    continue
+                cc = u.get("cache_creation") or {}
+                cw_total = u.get("cache_creation_input_tokens") or 0
+                cw1h = cc.get("ephemeral_1h_input_tokens") or 0
+                cw5 = cc.get("ephemeral_5m_input_tokens", cw_total - cw1h) or 0
+                yield Turn(ts, "claude", m.get("model") or "?", d.get("cwd") or "",
+                           d.get("sessionId") or os.path.basename(path), u.get("input_tokens") or 0,
+                           u.get("output_tokens") or 0, u.get("cache_read_input_tokens") or 0, cw5, cw1h,
+                           d.get("effort") or "default")
+
+
+# agy stores usage as protobuf in conversations/*.db, table gen_metadata, message 1.4:
+#   2 = uncached input, 5 = cached input (cache read), 3 = output (= 9 thinking + 10 visible).
+#   Field 1 is a model enum, not tokens. Inferred from the data (see README), not documented.
+def _varint(b, i):
+    r = s = 0
+    while True:
+        x = b[i]; i += 1; r |= (x & 0x7F) << s; s += 7
+        if x < 0x80:
+            return r, i
+
+
+def pb_fields(b):
+    i, out = 0, []
+    while i < len(b):
+        k, i = _varint(b, i)
+        f, t = k >> 3, k & 7
+        if t == 0:
+            v, i = _varint(b, i)
+        elif t == 1:
+            v = b[i:i + 8]; i += 8
+        elif t == 5:
+            v = b[i:i + 4]; i += 4
+        elif t == 2:
+            n, i = _varint(b, i); v = b[i:i + n]; i += n
+        else:
+            raise ValueError("unsupported wire type")
+        out.append((f, t, v))
+    return out
+
+
+def pb_get(b, *path):
+    for p in path:
+        nxt = [v for f, t, v in pb_fields(b) if f == p]
+        if not nxt:
+            return None
+        b = nxt[0]
+    return b
+
+
+MODEL_RE = re.compile(rb"(gemini-\d[\w.\-]*|claude-[a-z]+-\d[\w.\-]*)")
+LEVEL_RE = re.compile(rb"(?:Gemini|Claude) [A-Za-z0-9 .]+?\((Low|Medium|High|XHigh|Max)\)")
+
+
+def pb_strings(b, depth=0):
+    """Every length-delimited field, recursing into those that parse as messages. Matching whole
+    fields (not a regex over raw bytes) keeps a following field tag out of the model name."""
+    try:
+        fs = pb_fields(b)
+    except (ValueError, IndexError):
+        return
+    for f, t, v in fs:
+        if t == 2:
+            yield v
+            if depth < 6 and len(v) > 1:
+                yield from pb_strings(v, depth + 1)
+
+
+def agy_model_level(data):
+    """gen_metadata 1.19 is the model ID and 1.21 its display name with the level, e.g.
+    'Gemini 4 Neon (High)'; 3.28 (sometimes) is the requested ID with a level suffix. Fall back to
+    scanning whole string fields if those move."""
+    model = level = None
+    try:
+        mid, disp, req = pb_get(data, 1, 19), pb_get(data, 1, 21), pb_get(data, 3, 28)
+    except (ValueError, IndexError):
+        mid = disp = req = None
+    if isinstance(mid, bytes) and MODEL_RE.fullmatch(mid):
+        model = mid.decode()
+    if isinstance(disp, bytes):
+        m = LEVEL_RE.fullmatch(disp)
+        level = m.group(1).decode().lower() if m else None
+    if isinstance(req, bytes) and MODEL_RE.fullmatch(req):
+        sm = LEVEL_SUFFIX.search(req.decode())
+        model = model or (req.decode()[:sm.start()] if sm else req.decode())
+        level = level or (sm.group(1) if sm else None)
+    if model and level:
+        return model, level
+    for v in pb_strings(data):
+        if model is None and MODEL_RE.fullmatch(v):
+            model = v.decode()
+        if level is None:
+            m = LEVEL_RE.fullmatch(v)
+            if m:
+                level = m.group(1).decode().lower()
+        if model and level:
+            break
+    return model or "?", level or "?"
+LEVEL_SUFFIX = re.compile(r"-(minimal|low|medium|high|xhigh|max)(?:-thinking)?$")
+PATH_RE = re.compile(rb"(?:file://)?(/(?:Users|home)/[A-Za-z0-9._@+~/\-]+)")
+
+
+def agy_workspace(con):
+    """Workspace URI lives at trajectory_metadata_blob 1.1 when present; otherwise the most frequent
+    path string in step metadata is the workspace (files inside it appear far less often)."""
+    row = con.execute("select data from trajectory_metadata_blob").fetchone()
+    if row and row[0]:
+        try:
+            v = pb_get(row[0], 1, 1)
+        except (ValueError, IndexError):
+            v = None
+        if isinstance(v, bytes) and v.startswith(b"file://"):
+            return v[7:].decode("utf-8", "replace").rstrip("/")
+    c = collections.Counter()
+    for (meta,) in con.execute("select metadata from steps"):
+        if meta:
+            c.update(m.group(1).rstrip(b"/.`") for m in PATH_RE.finditer(meta))
+    return c.most_common(1)[0][0].decode("utf-8", "replace") if c else ""
+
+
+def read_agy(root):
+    for db in glob.glob(os.path.join(root, "*.db")):
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            cwd = agy_workspace(con)
+            t0 = None
+            for (meta,) in con.execute("select metadata from steps order by idx limit 5"):
+                try:
+                    sec = pb_get(meta, 1, 1) if meta else None
+                except (ValueError, IndexError):
+                    sec = None
+                if isinstance(sec, int) and sec > 1e9:
+                    t0 = dt.datetime.fromtimestamp(sec).astimezone(); break
+            if t0 is None:
+                t0 = dt.datetime.fromtimestamp(os.path.getmtime(db)).astimezone()
+            rows = con.execute("select data from gen_metadata order by idx").fetchall()
+        except sqlite3.Error as e:
+            log(f"skip {os.path.basename(db)}: {e}")
+            continue
+        for (data,) in rows:
+            try:
+                u = pb_get(data, 1, 4)
+                if u is None:
+                    continue
+                f = {k: v for k, t, v in pb_fields(u) if t == 0}
+            except (ValueError, IndexError):
+                continue
+            model, level = agy_model_level(data)
+            sm = LEVEL_SUFFIX.search(model)   # a model ID that carries its level, e.g. gemini-4-neon-high
+            if sm:
+                model, level = model[:sm.start()], (level if level != "?" else sm.group(1))
+            yield Turn(t0, "agy", model, cwd, os.path.basename(db), f.get(2, 0), f.get(3, 0),
+                       f.get(5, 0), 0, 0, level)
+
+
+# ---------------------------------------------------------------- pricing
+def load_prices(path):
+    with open(path) as fh:
+        p = json.load(fh)
+    return p.get("models", {}), p.get("aliases", {})
+
+
+def norm_model(name, aliases):
+    if name in aliases:
+        return aliases[name]
+    n = name.split("/")[-1].split("[")[0]
+    n = re.sub(r"@\d{8}$|-\d{8}$", "", n)
+    return aliases.get(n, n)
+
+
+def turn_cost(t, models, aliases, regional=0.0):
+    m = norm_model(t.model, aliases)
+    p = models.get(m) or models.get(re.sub(r"-preview$", "", m))
+    if p is None:
+        return None
+    mult = 1.0
+    if p.get("long_threshold") and t.inp + t.cr + t.cw5 + t.cw1h > p["long_threshold"]:
+        mult = p.get("long_multiplier", 1.0)
+    c = (t.inp * p["input"] + t.out * p["output"] + t.cr * p["cache_read"]
+         + t.cw5 * p.get("cache_write_5m", 0) + t.cw1h * p.get("cache_write_1h", 0)) / 1e6
+    return c * mult * (1 + regional)
+
+
+# ---------------------------------------------------------------- units of work
+DEFAULT_RULES = [
+    # (regex on worktree basename after the repo prefix, kind, key template)
+    [r"^(?:review-)?pr-?(\d+)$", "review", "pr{0}"],
+    [r"^[a-z0-9_.-]+-pr-?(\d+)$", "review", "pr{0}"],
+]
+
+
+def build_classifier(cwds, ticket_prefixes, rules):
+    """Repo roots are auto-detected: a directory whose basename is the prefix of >= 3 sibling worktrees."""
+    dirs = set()
+    for c in cwds:   # include ancestors, so a session started in a worktree subdirectory still counts
+        while c and c != os.path.dirname(c):
+            dirs.add(c); c = os.path.dirname(c)
+    prefix_count = collections.Counter()
+    for c in dirs:
+        b = os.path.basename(c)
+        if "-" in b:
+            prefix_count[(os.path.dirname(c), b.split("-")[0])] += 1
+    roots = {os.path.join(d, p) for (d, p), n in prefix_count.items() if n >= 3}
+    tick = re.compile(r"(?:^|-)((?:%s)-\d+)(?:-|$)" % "|".join(map(re.escape, ticket_prefixes)), re.I) \
+        if ticket_prefixes else None
+    compiled = [(re.compile(r, re.I), k, tpl) for r, k, tpl in rules]
+
+    def classify(cwd, day):
+        """Walk up from cwd so sessions started in a subdirectory still map to their worktree."""
+        p = cwd
+        while p and p != os.path.dirname(p):
+            r = classify_one(p, day)
+            if r[0] != "other":
+                return r
+            p = os.path.dirname(p)
+        return classify_one(cwd, day)
+
+    def classify_one(cwd, day):
+        if cwd in roots:
+            return "coord", day, cwd
+        d, b = os.path.dirname(cwd), os.path.basename(cwd)
+        root = None
+        if "-" in b and os.path.join(d, b.split("-")[0]) in roots:
+            root = os.path.join(d, b.split("-")[0])
+            rest = b[len(b.split("-")[0]) + 1:]
+            for rx, kind, tpl in compiled:
+                m = rx.match(rest)
+                if m:
+                    return kind, tpl.format(*m.groups()), root
+            if tick:
+                m = tick.search(rest)
+                if m:
+                    return "authored", m.group(1).lower(), root
+            m = re.match(r"^[a-z][a-z0-9_.]*-(\d{3,})$", rest)  # <login>-<number>: someone's PR
+            if m:
+                return "review", "pr" + m.group(1), root
+        return "other", b or "(none)", root
+    return classify, roots
+
+
+def gh_merged(root, since):
+    try:
+        out = subprocess.run(
+            ["gh", "pr", "list", "--author", "@me", "--state", "merged", "--limit", "1000",
+             "--search", f"merged:>={since}", "--json", "number,headRefName,additions,deletions,mergedAt"],
+            cwd=root, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"gh unavailable for {root}: {e}")
+        return None
+    if out.returncode != 0:
+        log(f"gh failed in {root}: {out.stderr.strip()[:200]}")
+        return None
+    return json.loads(out.stdout or "[]")
+
+
+# ---------------------------------------------------------------- stats
+def pct(xs, q):
+    xs = sorted(xs)
+    if not xs:
+        return float("nan")
+    k = (len(xs) - 1) * q
+    lo, hi = math.floor(k), math.ceil(k)
+    return xs[lo] + (xs[hi] - xs[lo]) * (k - lo)
+
+
+def fit_loglog(pairs):
+    """OLS of log(cost) on log(lines+1). Returns (a, b, r) or None."""
+    pts = [(math.log(l + 1), math.log(c)) for l, c in pairs if c > 0 and l is not None]
+    if len(pts) < 8:
+        return None
+    xs, ys = zip(*pts)
+    mx, my = statistics.fmean(xs), statistics.fmean(ys)
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    if sxx == 0 or syy == 0:
+        return None
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    b = sxy / sxx
+    return my - b * mx, b, sxy / math.sqrt(sxx * syy)
+
+
+# ---------------------------------------------------------------- chart
+def fmt_n(x):
+    return "" if x is None else f"{x:,.0f}"
+
+
+def fmt_usd(x):
+    return "n/a" if x is None or (isinstance(x, float) and math.isnan(x)) else (
+        f"${x:,.0f}" if abs(x) >= 100 else f"${x:,.2f}")
+
+
+def svg_chart(rows, cfrows, path):
+    """rows: [(label, before, after)] medians. cfrows: [(label, counterfactual, lo, hi, actual)].
+    Static SVG with native <title> tooltips and light/dark via prefers-color-scheme.
+    Palette: dataviz reference slots 1-2, validated light and dark; values are always labelled
+    in text ink (slot 2 is under 3:1 on light, so labels and the report table carry it)."""
+    W, left, right, bar, gap, grp = 780, 230, 90, 14, 2, 20
+    ok = lambda v: v is not None and not (isinstance(v, float) and math.isnan(v))
+    H = 70 + len(rows) * (2 * bar + gap + grp) + (60 + len(cfrows) * (2 * bar + gap + grp) + 20 if cfrows else 0)
+    o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" '
+         'font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="12">',
+         "<style>.bg{fill:#fff}.t1{fill:#191919}.t2{fill:#666}.s1{fill:#257de0}.s2{fill:#f47230}.wh{stroke:#191919}"
+         "@media (prefers-color-scheme:dark){.bg{fill:#191919}.t1{fill:#efefef}.t2{fill:#9c9c9c}"
+         ".s1{fill:#338ced}.s2{fill:#e76624}.wh{stroke:#efefef}}</style>",
+         f'<rect class="bg" width="{W}" height="{H}"/>']
+
+    def panel(y, title, legend, items):
+        o.append(f'<text class="t1" x="16" y="{y}" font-size="15" font-weight="600">{title}</text>')
+        o.append(f'<rect class="s1" x="{left}" y="{y+10}" width="10" height="10" rx="2"/>'
+                 f'<text class="t2" x="{left+14}" y="{y+19}">{legend[0]}</text>'
+                 f'<rect class="s2" x="{left+190}" y="{y+10}" width="10" height="10" rx="2"/>'
+                 f'<text class="t2" x="{left+204}" y="{y+19}">{legend[1]}</text>')
+        vals = [v for it in items for v in (it[1], it[3], it[4]) if ok(v)]
+        vmax = max(vals or [1]) or 1
+        sc = lambda v: (W - left - right) * v / vmax
+        y += 36
+        for label, v1, lo, hi, v2 in items:
+            o.append(f'<text class="t1" x="{left-10}" y="{y+bar+4}" text-anchor="end">{label}</text>')
+            for v, cls, who in ((v1, "s1", legend[0]), (v2, "s2", legend[1])):
+                w = sc(v) if ok(v) else 0
+                if ok(v):
+                    o.append(f'<rect class="{cls}" x="{left}" y="{y}" width="{max(w, 1):.1f}" height="{bar}" rx="4">'
+                             f'<title>{label}, {who}: {fmt_usd(v)}</title></rect>')
+                tx = left + w + 6
+                if cls == "s1" and ok(lo) and ok(hi):
+                    a, b, my = left + sc(lo), left + sc(hi), y + bar / 2
+                    o.append(f'<path class="wh" d="M{a:.1f} {my}H{b:.1f}M{a:.1f} {my-5}V{my+5}M{b:.1f} {my-5}V{my+5}" '
+                             f'stroke-width="1.5" fill="none"><title>90% interval {fmt_usd(lo)} to {fmt_usd(hi)}</title></path>')
+                    tx = max(tx, b + 6)
+                o.append(f'<text class="t1" x="{tx:.1f}" y="{y+bar-3}">{fmt_usd(v) if ok(v) else "no data yet"}</text>')
+                y += bar + gap
+            y += grp
+        return y
+
+    y = panel(26, "Median cost per unit of work (list prices)", ("Before (baseline)", "After (agent-swap)"),
+              [(l, b, None, None, a) for l, b, a in rows])
+    if cfrows:
+        y = panel(y + 24, "After-period work: actual vs baseline-cost counterfactual",
+                  ("Counterfactual (baseline cost)", "Actual"), cfrows)
+        o.append(f'<text class="t2" x="{left}" y="{y}">Whisker: 90% bootstrap interval over baseline units.</text>')
+    o.append("</svg>")
+    with open(path, "w") as fh:
+        fh.write("\n".join(o))
+
+
+# ---------------------------------------------------------------- fetch prices
+CATALOG = "https://cloudbilling.googleapis.com/v1"
+
+
+def fetch_prices(path):
+    tok = None
+    for cmd in (["gcloud", "auth", "print-access-token"], ["gcloud", "auth", "application-default", "print-access-token"]):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0 and r.stdout.strip():
+            tok = r.stdout.strip(); break
+    if not tok:
+        sys.exit("agent-bench: --fetch-prices needs gcloud credentials (gcloud auth login or application-default login)")
+
+    def get(url):
+        # curl, not urllib: python.org builds on macOS often lack CA certs. Header via stdin keeps
+        # the token out of the process list.
+        r = subprocess.run(["curl", "-sfS", "--max-time", "60", "-H", "@-", url], input=f"Authorization: Bearer {tok}\n",
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit(f"agent-bench: billing catalog request failed: {r.stderr.strip()[:200]}")
+        return json.loads(r.stdout)
+    svc = [s for s in get(f"{CATALOG}/services?pageSize=5000")["services"] if s["displayName"] == "Vertex AI"]
+    if not svc:
+        sys.exit("agent-bench: Vertex AI service not found in the billing catalog")
+    sid, skus, page = svc[0]["serviceId"], [], ""
+    while True:
+        d = get(f"{CATALOG}/services/{sid}/skus?pageSize=5000&pageToken={page}")
+        skus += d.get("skus", [])
+        page = d.get("nextPageToken")
+        if not page:
+            break
+
+    def price(s):
+        try:
+            u = s["pricingInfo"][0]["pricingExpression"]["tieredRates"][-1]["unitPrice"]
+        except (KeyError, IndexError):
+            return None
+        return round((int(u.get("units", 0)) + u.get("nanos", 0) / 1e9) * 1e6, 6)
+    found = collections.defaultdict(dict)
+    skip = re.compile(r"batch|priority|cyber|codemender|tuned|image|video|audio|live|flex|deferred|off-?peak", re.I)
+    for s in skus:
+        dsc = s.get("description", "")
+        if skip.search(dsc):
+            continue
+        m = re.match(r"Gemini ([\d.]+) ([A-Za-z]+(?: [A-Za-z]+)*?) Global Text (Input Caching|Input|Output)\b", dsc)
+        if m:
+            model = f"gemini-{m.group(1)}-{m.group(2).lower().replace(' ', '-')}"
+            field = {"Input": "input", "Output": "output", "Input Caching": "cache_read"}[m.group(3)]
+            found[model][field] = price(s)
+            continue
+        m = re.match(r"Claude ([A-Za-z]+) (\d) (\d) — (Input Tokens|Output Tokens|Input Cache Read Tokens|"
+                     r"Input Cache Write Tokens \(TTL (\d+) seconds\)) — global — Context Window Size from 0 ", dsc)
+        if m:
+            model = f"claude-{m.group(1).lower()}-{m.group(2)}-{m.group(3)}"
+            k = m.group(4)
+            field = ("input" if k.startswith("Input Tokens") else "output" if k.startswith("Output")
+                     else "cache_read" if "Read" in k else "cache_write_1h" if m.group(5) == "3600" else "cache_write_5m")
+            found[model][field] = price(s)
+    with open(path) as fh:
+        conf = json.load(fh)
+    today = dt.date.today().isoformat()
+    n = 0
+    for model, f in found.items():
+        if not {"input", "output"} <= f.keys():
+            continue
+        row = conf["models"].get(model, {"cache_write_5m": 0, "cache_write_1h": 0})
+        row.update({k: v for k, v in f.items() if v is not None})
+        row.update(source=f"billing-catalog {sid} (Vertex AI, global, online)", as_of=today)
+        conf["models"][model] = row
+        n += 1
+    with open(path, "w") as fh:
+        json.dump(conf, fh, indent=2)
+        fh.write("\n")
+    log(f"updated {n} model rows in {path} from the billing catalog")
+
+
+def install_day():
+    """Earliest agent-swap footprint: install.sh backups, delegation logs (both named YYYYmmdd-...)."""
+    state = os.environ.get("AGENT_SWAP_STATE_DIR", os.path.join(HOME, ".local/state/agent-swap"))
+    days = []
+    for sub in ("backups", "delegations"):
+        for n in os.listdir(os.path.join(state, sub)) if os.path.isdir(os.path.join(state, sub)) else []:
+            m = re.match(r"(\d{4})(\d{2})(\d{2})-", n)
+            if m:
+                days.append(dt.date(*map(int, m.groups())))
+    return min(days) if days else None
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--split", help="first day of the 'after' period (default: the day agent-swap was installed)")
+    ap.add_argument("--since", help="ignore activity before this date")
+    ap.add_argument("--until", help="ignore activity after this date")
+    ap.add_argument("--pi-dir", default=os.path.join(HOME, ".pi/agent/sessions"))
+    ap.add_argument("--claude-dir", default=os.path.join(HOME, ".claude/projects"))
+    ap.add_argument("--agy-dir", default=os.path.join(HOME, ".gemini/antigravity-cli/conversations"))
+    ap.add_argument("--baseline-harness", default="pi",
+                    help="harness that alone defines the baseline; other harnesses before --split are reported separately")
+    ap.add_argument("--prices", default=os.path.join(REPO, "config/prices.json"))
+    ap.add_argument("--regional-premium", type=float, default=0.0, help="e.g. 0.10 for Vertex regional endpoints")
+    ap.add_argument("--ticket-prefix", action="append", help="ticket key prefix for authored work (default: eng)")
+    ap.add_argument("--map", help="JSON file: list of [regex, kind, key-template] rules tried before the defaults")
+    ap.add_argument("--no-gh", action="store_true", help="don't ask gh which authored PRs merged")
+    ap.add_argument("--redact", action="store_true", help="hash unit names in outputs for sharing")
+    ap.add_argument("--out", default=os.path.join(HOME, ".local/state/agent-swap/bench", dt.date.today().isoformat()))
+    ap.add_argument("--json", action="store_true", help="also print the summary as JSON on stdout")
+    ap.add_argument("--fetch-prices", action="store_true", help="refresh --prices from the Cloud Billing Catalog and exit")
+    ap.add_argument("--seed", type=int, default=7)
+    a = ap.parse_args()
+
+    if a.fetch_prices:
+        return fetch_prices(a.prices)
+
+    models, aliases = load_prices(a.prices)
+    split = dt.date.fromisoformat(a.split) if a.split else install_day()
+    if split is None:
+        sys.exit("agent-bench: can't tell when agent-swap was installed; pass --split YYYY-MM-DD")
+    log(f"split: after period starts {split}" + ("" if a.split else " (agent-swap install date; override with --split)"))
+    since = dt.date.fromisoformat(a.since) if a.since else None
+    until = dt.date.fromisoformat(a.until) if a.until else None
+    rules = (json.load(open(a.map)) if a.map else []) + DEFAULT_RULES
+    tickets = a.ticket_prefix or ["eng"]
+
+    turns = []
+    for name, reader, root in (("pi", read_pi, a.pi_dir), ("claude", read_claude, a.claude_dir), ("agy", read_agy, a.agy_dir)):
+        if not os.path.isdir(root):
+            log(f"{name}: {root} not found, skipping")
+            continue
+        n0 = len(turns)
+        for t in reader(root):
+            d = t.ts.date()
+            if (since and d < since) or (until and d > until):
+                continue
+            turns.append(t)
+        log(f"{name}: {len(turns) - n0} turns")
+    if not turns:
+        sys.exit("agent-bench: no usage found")
+
+    classify, roots = build_classifier({t.cwd for t in turns if t.cwd}, tickets, rules)
+    unpriced = collections.Counter()
+    by_model = collections.defaultdict(lambda: collections.Counter())
+    units = {}
+    excluded = collections.Counter()   # non-baseline harness activity before the split
+    by_level = collections.defaultdict(lambda: {"calls": 0, "usd": 0.0, "inp": 0, "out": 0, "cr": 0, "cw": 0,
+                                                "units": collections.defaultdict(lambda: [0, 0.0])})
+    for t in turns:
+        period = "after" if t.ts.date() >= split else "before"
+        c = turn_cost(t, models, aliases, a.regional_premium)
+        if c is None:
+            if t.inp + t.out + t.cr:
+                unpriced[norm_model(t.model, aliases)] += t.inp + t.out + t.cr + t.cw5 + t.cw1h
+            c = 0.0
+        bm = by_model[(period, t.harness, norm_model(t.model, aliases))]
+        for k in ("inp", "out", "cr", "cw5", "cw1h"):
+            bm[k] += getattr(t, k)
+        bm["turns"] += 1; bm["usd"] += c
+        if period == "before" and t.harness != a.baseline_harness:
+            excluded[t.harness] += c
+            continue
+        kind, key, root = classify(t.cwd, t.ts.date().isoformat())
+        u = units.setdefault((kind, key), {"kind": kind, "key": key, "root": root, "usd": 0.0, "turns": 0,
+                                           "periods": collections.Counter(), "by_harness": collections.Counter(),
+                                           "turns_by_harness": collections.Counter(),
+                                           "first": t.ts, "pr": None, "lines": None, "merged": None})
+        u["usd"] += c; u["turns"] += 1; u["periods"][period] += c; u["by_harness"][t.harness] += c
+        L = by_level[(period, t.harness, norm_model(t.model, aliases), t.level)]
+        L["calls"] += 1; L["usd"] += c; L["inp"] += t.inp; L["out"] += t.out; L["cr"] += t.cr; L["cw"] += t.cw5 + t.cw1h
+        if kind in KINDS:
+            L["units"][(kind, key)][0] += 1; L["units"][(kind, key)][1] += c
+        u["turns_by_harness"][t.harness] += 1
+        u["first"] = min(u["first"], t.ts)
+        if root:
+            u["root"] = root
+
+    # merged-PR join for authored work
+    gh_ok = False
+    if not a.no_gh:
+        first_day = min(t.ts for t in turns).date().isoformat()
+        for root in sorted({u["root"] for u in units.values() if u["kind"] == "authored" and u["root"]}):
+            prs = gh_merged(root, first_day) if os.path.isdir(root) else None
+            if prs is None:
+                continue
+            gh_ok = True
+            for u in units.values():
+                if u["kind"] != "authored" or u["root"] != root:
+                    continue
+                hits = [p for p in prs if u["key"] in p["headRefName"].lower()]
+                if hits:
+                    p = max(hits, key=lambda p: p["mergedAt"])
+                    u.update(pr=p["number"], lines=p["additions"] + p["deletions"], merged=p["mergedAt"][:10])
+                else:
+                    u["merged"] = False
+
+    for u in units.values():
+        u["straddles"] = len([p for p, v in u["periods"].items() if v > 0]) > 1
+        u["period"] = "after" if u["first"].date() >= split else "before"
+        u["counts"] = (u["kind"] in KINDS and not u["straddles"] and u["usd"] > 0
+                       and not (u["kind"] == "authored" and gh_ok and not u["merged"]))
+
+    def costs(period, kind):
+        return [u["usd"] for u in units.values() if u["counts"] and u["period"] == period and u["kind"] == kind]
+
+    stats = {}
+    for period in ("before", "after"):
+        for kind in KINDS:
+            xs = costs(period, kind)
+            stats[(period, kind)] = {"n": len(xs), "median": pct(xs, .5) if xs else float("nan"),
+                                     "p25": pct(xs, .25) if xs else float("nan"),
+                                     "p75": pct(xs, .75) if xs else float("nan"),
+                                     "mean": statistics.fmean(xs) if xs else float("nan"),
+                                     "total": sum(xs)}
+
+    # counterfactual: after units priced at the baseline median of their kind
+    base = {k: [u for u in units.values() if u["counts"] and u["period"] == "before" and u["kind"] == k] for k in KINDS}
+    after_units = [u for u in units.values() if u["counts"] and u["period"] == "after"]
+    fit = fit_loglog([(u["lines"], u["usd"]) for u in base["authored"]]) if gh_ok else None
+    use_fit = fit is not None and abs(fit[2]) >= 0.3
+
+    def cf_total(sample, todo):
+        med = {k: pct([u["usd"] for u in sample[k]], .5) if sample[k] else None for k in KINDS}
+        f = fit_loglog([(u["lines"], u["usd"]) for u in sample["authored"]]) if use_fit else None
+        tot = 0.0
+        for u in todo:
+            if u["kind"] == "authored" and f and u["lines"] is not None:
+                tot += math.exp(f[0] + f[1] * math.log(u["lines"] + 1))
+            elif med[u["kind"]] is not None:
+                tot += med[u["kind"]]
+        return tot
+    cf = None
+    if after_units and any(base.values()):
+        rng = random.Random(a.seed)
+        point = cf_total(base, after_units)
+        boots = sorted(cf_total({k: [rng.choice(v) for _ in v] if v else [] for k, v in base.items()}, after_units)
+                       for _ in range(2000))
+        actual = sum(u["usd"] for u in after_units if base[u["kind"]])
+        cf = {"actual": actual, "point": point, "lo": pct(boots, .05), "hi": pct(boots, .95),
+              "n_after": len(after_units), "groups": {}}
+        # Split: units where another harness did work (agent-swap's effect) vs baseline-harness-only
+        # units (a control: period drift, model upgrades and work mix with no routing change).
+        for g, pred in (("touched", lambda u: any(v > 0 for h, v in u["by_harness"].items() if h != a.baseline_harness)),
+                        ("control", lambda u: not any(v > 0 for h, v in u["by_harness"].items() if h != a.baseline_harness))):
+            grp = [u for u in after_units if pred(u)]
+            if grp:
+                rng = random.Random(a.seed)
+                bs = sorted(cf_total({k: [rng.choice(v) for _ in v] if v else [] for k, v in base.items()}, grp)
+                            for _ in range(2000))
+                cf["groups"][g] = {"n": len(grp), "actual": sum(u["usd"] for u in grp if base[u["kind"]]),
+                                   "point": cf_total(base, grp), "lo": pct(bs, .05), "hi": pct(bs, .95)}
+
+    # outputs
+    os.makedirs(a.out, exist_ok=True)
+    def name(u):
+        if not a.redact:
+            return u["key"]
+        return f"{u['kind']}-{hashlib.sha1(u['key'].encode()).hexdigest()[:6]}"
+    with open(os.path.join(a.out, "units.csv"), "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["period", "kind", "unit", "usd", "usd_pi", "usd_claude", "usd_agy", "turns", "counts",
+                    "straddles", "merged_pr", "lines"])
+        for u in sorted(units.values(), key=lambda u: (u["period"], u["kind"], -u["usd"])):
+            w.writerow([u["period"], u["kind"], name(u), f"{u['usd']:.4f}"] +
+                       [f"{u['by_harness'][h]:.4f}" for h in ("pi", "claude", "agy")] +
+                       [u["turns"], u["counts"], u["straddles"], "" if a.redact else (u["pr"] or ""), u["lines"] or ""])
+    with open(os.path.join(a.out, "turns_summary.csv"), "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["period", "harness", "model", "turns", "input", "output", "cache_read", "cache_write_5m",
+                    "cache_write_1h", "usd"])
+        for (p, h, m), c in sorted(by_model.items()):
+            w.writerow([p, h, m, c["turns"], c["inp"], c["out"], c["cr"], c["cw5"], c["cw1h"], f"{c['usd']:.4f}"])
+
+    short = {"review": "Reviewed PR", "authored": "Merged authored PR", "coord": "Coordination day"}
+    rows = [(f"{short[k]} (n={stats[('before', k)]['n']}/{stats[('after', k)]['n']})",
+             stats[("before", k)]["median"], stats[("after", k)]["median"])
+            for k in KINDS if stats[("before", k)]["n"] or stats[("after", k)]["n"]]
+    cfrows = []
+    if cf:
+        cfrows.append((f"All after-period units ({cf['n_after']})", cf["point"], cf["lo"], cf["hi"], cf["actual"]))
+        for g, label in (("touched", "Routed by agent-swap"), ("control", f"Control: {a.baseline_harness} only")):
+            if g in cf["groups"]:
+                G = cf["groups"][g]
+                cfrows.append((f"{label} ({G['n']})", G["point"], G["lo"], G["hi"], G["actual"]))
+    svg_chart(rows, cfrows, os.path.join(a.out, "chart.svg"))
+
+    pairs = [u for u in units.values() if u["kind"] == "review" and u["period"] == "after"
+             and sum(1 for v in u["by_harness"].values() if v > 0) >= 2]
+    levels = level_summary(by_level, models, aliases)
+    harness = harness_effect(turns, split, models, aliases, a.baseline_harness)
+    report = render_report(a, split, turns, by_model, stats, cf, pairs, units, excluded, unpriced,
+                           gh_ok, fit, use_fit, name, roots, levels, harness)
+    with open(os.path.join(a.out, "report.md"), "w") as fh:
+        fh.write(report)
+    log(f"wrote {a.out}/report.md, chart.svg, units.csv, turns_summary.csv")
+    if a.json:
+        print(json.dumps({"stats": {f"{p}.{k}": v for (p, k), v in stats.items()}, "counterfactual": cf,
+                          "levels": levels, "harness_effect": harness, "excluded_before": dict(excluded), "unpriced_tokens": dict(unpriced)},
+                         indent=2, default=str))
+
+
+MIN_LEVEL_CALLS = 20   # below this, a high-vs-medium comparison is noise
+LEVEL_ORDER = {"minimal": 0, "low": 1, "medium": 2, "default": 2, "high": 3, "xhigh": 4, "max": 5, "?": 9}
+
+
+CTX_BINS = [0, 25e3, 50e3, 100e3, 150e3, 200e3, 400e3, float("inf")]
+
+
+def harness_effect(turns, split, models, aliases, baseline="pi", seed=7, boots=300):
+    """Harness alone, with model and thinking level held constant: each after-period call in another
+    harness is priced at what the baseline harness paid for calls on the same model and level at the
+    same context size. Two variants: matched context, and overhead-adjusted (context shifted by the
+    difference in base prompt, the p25 of first-call context per harness and model family). Calls per
+    task are NOT isolated; that needs the same task run in both harnesses."""
+    ctx = lambda t: t.inp + t.cr + t.cw5 + t.cw1h
+    fam = lambda m: "claude" if m.startswith("claude") else "gemini" if m.startswith("gemini") else "other"
+    bin_of = lambda x: next(i for i in range(len(CTX_BINS) - 1) if x < CTX_BINS[i + 1])
+    first, cells = {}, collections.defaultdict(lambda: collections.defaultdict(list))
+    base_day = collections.defaultdict(float)   # baseline-harness spend per model family, before the split
+    days = set()
+    for t in turns:
+        m, x = norm_model(t.model, aliases), ctx(t)
+        k = (t.harness, t.session)
+        if k not in first or t.ts < first[k][0]:
+            first[k] = (t.ts, fam(m), x)
+        c = turn_cost(t, models, aliases)
+        per = "after" if t.ts.date() >= split else "before"
+        if per == "before" and t.harness == baseline:
+            days.add(t.ts.date())
+            base_day[fam(m)] += c or 0
+        if not c:
+            continue
+        cells[(m, t.level)][(t.harness, per)].append((x, c, t.out, t.cr / x if x else 0, (t.cw5 + t.cw1h) / x if x else 0))
+    fo = collections.defaultdict(list)
+    for h, f, x in ((k[0], v[1], v[2]) for k, v in first.items()):
+        fo[(h, f)].append(x)
+    floor = {k: pct(v, .25) for k, v in fo.items() if len(v) >= 5 and k[1] != "other"}
+
+    def as_if(calls, ref, shift, rng=None):
+        if rng:
+            ref = [rng.choice(ref) for _ in ref]
+        rb = collections.defaultdict(list)
+        for x, c, *_ in ref:
+            rb[bin_of(x)].append(c)
+        allm = statistics.fmean(c for _, c, *_ in ref)
+        return sum(statistics.fmean(rb[bin_of(max(x - shift, 0))]) if len(rb[bin_of(max(x - shift, 0))]) >= 10 else allm
+                   for x, *_ in calls)
+    mean = lambda xs: statistics.fmean(xs) if xs else 0
+    out = {"floor": {f"{h}/{f}": v for (h, f), v in floor.items()}, "cells": [], "variants": {}, "skipped": []}
+    pairs = []
+    for (m, lv), g in sorted(cells.items()):
+        for (h, per), calls in g.items():
+            if h == baseline or per != "after" or len(calls) < 20:
+                continue
+            ref, refper = g.get((baseline, "after"), []), "after"
+            if len(ref) < 200 and len(g.get((baseline, "before"), [])) > len(ref):
+                ref, refper = g[(baseline, "before")], "before"
+            if len(ref) < 50:
+                out["skipped"].append({"harness": h, "model": m, "level": lv, "calls": len(calls), "ref_calls": len(ref)})
+                continue
+            shift = floor.get((h, fam(m)), 0) - floor.get((baseline, fam(m)), 0)
+            pairs.append((h, m, lv, calls, ref, shift))
+            a_, p_ = sum(c for _, c, *_ in calls), as_if(calls, ref, 0)
+            out["cells"].append({"harness": h, "model": m, "level": lv, "calls": len(calls), "ref_calls": len(ref),
+                                 "ref_period": refper, "actual": a_, "as_if_baseline": p_, "effect": (a_ - p_) / p_,
+                                 "cache_read": mean([r[3] for r in calls]), "cache_read_ref": mean([r[3] for r in ref]),
+                                 "cache_write": mean([r[4] for r in calls]), "cache_write_ref": mean([r[4] for r in ref]),
+                                 "out_per_call": mean([r[2] for r in calls]), "out_per_call_ref": mean([r[2] for r in ref])})
+    for variant, use_shift in (("matched", False), ("overhead_adjusted", True)):
+        rng, tot_a, tot_p, by_h, samples = random.Random(seed), 0.0, 0.0, collections.defaultdict(lambda: [0.0, 0.0]), [0.0] * boots
+        for h, m, lv, calls, ref, shift in pairs:
+            sh = shift if use_shift else 0
+            a_, p_ = sum(c for _, c, *_ in calls), as_if(calls, ref, sh)
+            tot_a += a_; tot_p += p_; by_h[h][0] += a_; by_h[h][1] += p_
+            for k in range(boots):
+                samples[k] += as_if(calls, ref, sh, rng)
+        samples.sort()
+        out["variants"][variant] = {"actual": tot_a, "as_if_baseline": tot_p,
+                                    "lo": samples[int(.05 * boots)] if pairs else 0, "hi": samples[int(.95 * boots) - 1] if pairs else 0,
+                                    "by_harness": {h: {"actual": v[0], "as_if_baseline": v[1]} for h, v in by_h.items()}}
+    # projection: baseline spend per active day on each family a harness serves, at that harness's effect
+    nd = len(days) or 1
+    proj = {}
+    for h in {c["harness"] for c in out["cells"]}:
+        hc = [c for c in out["cells"] if c["harness"] == h]
+        f = fam(hc[0]["model"])
+        robust = max(hc, key=lambda c: c["calls"])
+        comb = out["variants"]["overhead_adjusted"]["by_harness"].get(h)
+        proj[h] = {"family": f, "baseline_per_day": base_day[f] / nd,
+                   "robust_cell": f"{robust['model']} {robust['level']}", "robust_effect": robust["effect"],
+                   "combined_effect": (comb["actual"] - comb["as_if_baseline"]) / comb["as_if_baseline"] if comb else None}
+    out["projection"] = proj
+    return out
+
+
+def level_summary(by_level, models, aliases):
+    """Rows per (harness, model, thinking level) across both periods, plus a Gemini high-vs-medium comparison.
+    The direct thinking estimate prices only the extra output tokens per call at the model's output rate, so
+    it ignores knock-on effects (more calls, longer contexts) and is a lower bound on what high costs."""
+    rows = []
+    for (period, h, m, lv), L in by_level.items():
+        per_unit = [c for n, c in L["units"].values() if c > 0]
+        calls_unit = [n for n, c in L["units"].values() if c > 0]
+        rows.append({"period": period, "harness": h, "model": m, "level": lv, "calls": L["calls"], "usd": L["usd"],
+                     "usd_per_call": L["usd"] / L["calls"] if L["calls"] else 0,
+                     "out_per_call": L["out"] / L["calls"] if L["calls"] else 0,
+                     "in_per_call": (L["inp"] + L["cr"] + L["cw"]) / L["calls"] if L["calls"] else 0,
+                     "units": len(per_unit), "median_usd_unit": pct(per_unit, .5) if per_unit else None,
+                     "median_calls_unit": pct(calls_unit, .5) if calls_unit else None})
+    gem = collections.defaultdict(lambda: collections.defaultdict(lambda: {"calls": 0, "usd": 0.0, "inp": 0, "out": 0,
+                                                                           "cr": 0, "units": {}}))
+    for (period, h, m, lv), L in by_level.items():
+        if not m.startswith("gemini-"):
+            continue
+        g = gem[m][lv]
+        for k in ("calls", "usd", "inp", "out", "cr"):
+            g[k] += L[k]
+        for uk, (n, c) in L["units"].items():
+            prev = g["units"].get(uk, [0, 0.0])
+            g["units"][uk] = [prev[0] + n, prev[1] + c]
+    compare = []
+    for m, lv in sorted(gem.items()):
+        if len([k for k in lv if k in LEVEL_ORDER and k != "?"]) < 2:
+            continue
+        side = {}
+        for k in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            if k in lv:
+                g = lv[k]; pu = [c for n, c in g["units"].values() if c > 0]
+                side[k] = {"calls": g["calls"], "usd": g["usd"], "usd_per_call": g["usd"] / g["calls"],
+                           "out_per_call": g["out"] / g["calls"], "in_per_call": (g["inp"] + g["cr"]) / g["calls"],
+                           "units": len(pu), "median_usd_unit": pct(pu, .5) if pu else None,
+                           "median_calls_unit": pct([n for n, c in g["units"].values() if c > 0], .5) if pu else None}
+        price = models.get(norm_model(m, aliases), {}).get("output", 0)
+        steps, names = [], [k for k in ("minimal", "low", "medium", "high", "xhigh", "max") if k in side]
+        for lo, hi in zip(names, names[1:]):   # each step up: what the extra thinking cost
+            a_, b_ = side[lo], side[hi]
+            extra_out = max(b_["out_per_call"] - a_["out_per_call"], 0) * b_["calls"]
+            steps.append({"from": lo, "to": hi, "direct_thinking_usd": extra_out * price / 1e6,
+                          "enough": min(a_["calls"], b_["calls"]) >= MIN_LEVEL_CALLS})
+        compare.append({"model": m, "levels": side, "steps": steps})
+    return {"rows": rows, "gemini_compare": compare}
+
+
+def render_report(a, split, turns, by_model, stats, cf, pairs, units, excluded, unpriced, gh_ok, fit, use_fit, name, roots,
+                  levels=None, harness=None):
+    days = lambda p: sorted({t.ts.date() for t in turns if (t.ts.date() >= split) == (p == "after")})
+    bd, ad = days("before"), days("after")
+    span = lambda ds: f"{ds[0]} to {ds[-1]} ({len(ds)} active days)" if ds else "none"
+    L = ["# agent-bench: token spend per unit of work", "",
+         f"Baseline (before {split}): {a.baseline_harness} only, {span(bd)}.  ",
+         f"After: all harnesses, {span(ad)}.  ",
+         "Prices: list prices per token from `config/prices.json` (Vertex AI global endpoint via the Cloud Billing "
+         "Catalog; Haiku at Anthropic first-party list). Negotiated discounts are not applied.", ""]
+    L += ["## Headline", ""]
+    def vs(g):
+        """Actual vs counterfactual, as % change of actual relative to the pi-only estimate."""
+        ch = lambda ref: 100 * (g["actual"] - ref) / ref if ref else float("nan")
+        word = "less" if g["actual"] < g["point"] else "more"
+        return (f"would have cost **{fmt_usd(g['point'])}** at baseline per-unit cost (90% interval "
+                f"{fmt_usd(g['lo'])} to {fmt_usd(g['hi'])}). It cost **{fmt_usd(g['actual'])}**, "
+                f"**{fmt_usd(abs(g['actual'] - g['point']))} {word} ({ch(g['point']):+.0f}%; interval "
+                f"{ch(g['hi']):+.0f}% to {ch(g['lo']):+.0f}%)**")
+    if cf:
+        L.append(f"- All after-period work ({cf['n_after']} units) {vs(cf)}.")
+        gt, gc = cf["groups"].get("touched"), cf["groups"].get("control")
+        if gt:
+            L.append(f"  - Units where agent-swap routed work to another harness ({gt['n']}): {vs(gt)}.")
+        if gc:
+            L.append(f"  - Control, units still done only in {a.baseline_harness} ({gc['n']}): {vs(gc)}. "
+                     "This is the drift you'd see without any routing change.")
+    for k in KINDS:
+        b, af = stats[("before", k)], stats[("after", k)]
+        if b["n"] or af["n"]:
+            ch = (100 * (af["median"] - b["median"]) / b["median"]) if b["n"] and af["n"] and b["median"] else float("nan")
+            L.append(f"- Median cost {KIND_LABEL[k]}: {fmt_usd(b['median'])} before (n={b['n']}) vs "
+                     f"{fmt_usd(af['median'])} after (n={af['n']})" + ("" if math.isnan(ch) else f", {ch:+.0f}%") + ".")
+    L += ["", "![cost per unit](chart.svg)", ""]
+
+    L += ["## Same PR, different harness", "",
+          "Reviews in the after period where two or more harnesses worked on the same PR. "
+          "Strongest evidence here, because the work is held constant. Review quality isn't scored.", ""]
+    if pairs:
+        hs = [h for h in ("pi", "claude", "agy") if any(u["by_harness"][h] > 0 for u in pairs)]
+        HL = {"pi": "pi", "claude": "Claude Code", "agy": "agy"}
+        L += ["| PR | " + " | ".join(f"{HL[h]} $ (turns)" for h in hs) + " |", "|---|" + "---:|" * len(hs)]
+        for u in sorted(pairs, key=lambda u: u["key"]):
+            L.append(f"| {name(u)} | " + " | ".join(
+                f"{fmt_usd(u['by_harness'][h])} ({u['turns_by_harness'][h]:,})" for h in hs) + " |")
+        L.append("| **median** | " + " | ".join(
+            f"**{fmt_usd(pct([u['by_harness'][h] for u in pairs if u['by_harness'][h] > 0], .5))}**" for h in hs) + " |")
+        L += ["", f"Baseline median review ({a.baseline_harness} only, before): "
+              f"{fmt_usd(stats[('before', 'review')]['median'])} (n={stats[('before', 'review')]['n']})."]
+    else:
+        L.append("None found.")
+    L += [""]
+
+    L += ["## Per-unit cost by period", "", "| unit | period | n | median | p25 | p75 | mean | total |",
+          "|---|---|---:|---:|---:|---:|---:|---:|"]
+    for k in KINDS:
+        for p in ("before", "after"):
+            s = stats[(p, k)]
+            L.append(f"| {KIND_LABEL[k]} | {p} | {s['n']} | {fmt_usd(s['median'])} | {fmt_usd(s['p25'])} | "
+                     f"{fmt_usd(s['p75'])} | {fmt_usd(s['mean'])} | {fmt_usd(s['total'])} |")
+    other = {p: sum(u["usd"] for u in units.values() if u["period"] == p and not u["counts"]) for p in ("before", "after")}
+    L += ["", f"Not in the per-unit figures (other dirs, unmerged authored work, units that straddle the split, "
+          f"zero-cost units): {fmt_usd(other['before'])} before, {fmt_usd(other['after'])} after.", ""]
+
+    L += ["## Spend by harness and model", "", "| period | harness | model | turns | uncached in | cache read | cache write | output | $ |",
+          "|---|---|---|---:|---:|---:|---:|---:|---:|"]
+    M = lambda n: f"{n/1e6:,.1f}M"
+    for (p, h, m), c in sorted(by_model.items(), key=lambda kv: (kv[0][0] != "before", -kv[1]["usd"])):
+        if c["turns"] and (c["usd"] >= 0.01 or c["inp"] + c["out"]):
+            L.append(f"| {p} | {h} | {m} | {c['turns']:,} | {M(c['inp'])} | {M(c['cr'])} | {M(c['cw5'] + c['cw1h'])} | "
+                     f"{M(c['out'])} | {fmt_usd(c['usd'])} |")
+    L += [""]
+
+    if harness and harness["cells"]:
+        b = a.baseline_harness
+        L += ["## Harness-only effect", "",
+              f"Each after-period call in another harness, priced at what {b} paid for calls on the **same model, same thinking "
+              f"level and same context size**. Only the harness differs. Overhead-adjusted also shifts context by the difference "
+              f"in each harness's base prompt (system prompt and tools).", ""]
+        for v, label in (("matched", "Matched context"), ("overhead_adjusted", "Overhead-adjusted")):
+            V = harness["variants"][v]
+            if not V["as_if_baseline"]:
+                continue
+            sav = V["as_if_baseline"] - V["actual"]
+            L.append(f"- **{label}:** actual {fmt_usd(V['actual'])} vs the same calls in {b} {fmt_usd(V['as_if_baseline'])} "
+                     f"(90% range {fmt_usd(V['lo'])} to {fmt_usd(V['hi'])}): **{'saved' if sav >= 0 else 'cost'} {fmt_usd(abs(sav))}, "
+                     f"{100 * sav / V['as_if_baseline']:+.0f}%** (range {100 * (V['lo'] - V['actual']) / V['lo']:+.0f}% to "
+                     f"{100 * (V['hi'] - V['actual']) / V['hi']:+.0f}%). By harness: " + "; ".join(
+                         f"{h} {100 * (x['as_if_baseline'] - x['actual']) / x['as_if_baseline']:+.0f}%"
+                         for h, x in sorted(V["by_harness"].items())) + " (positive = cheaper than " + b + ").")
+        L += ["", f"| harness | model | level | calls | actual | same calls in {b} | effect | cache read | cache write | output/call |",
+              "|---|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+        for c in sorted(harness["cells"], key=lambda c: (c["harness"], -c["calls"])):
+            L.append(f"| {c['harness']} | {c['model']} | {c['level']} | {c['calls']:,} | {fmt_usd(c['actual'])} | "
+                     f"{fmt_usd(c['as_if_baseline'])} ({c['ref_calls']:,} {c['ref_period']}) | {100 * c['effect']:+.0f}% | "
+                     f"{c['cache_read']:.0%} vs {c['cache_read_ref']:.0%} | {c['cache_write']:.1%} vs {c['cache_write_ref']:.1%} | "
+                     f"{c['out_per_call']:,.0f} vs {c['out_per_call_ref']:,.0f} |")
+        fl = harness["floor"]
+        L += ["", "Base prompt (p25 of first-call context per session): " + ", ".join(f"{k} {v:,.0f}" for k, v in sorted(fl.items())) + " tokens."]
+        if harness["skipped"]:
+            L.append("No " + b + " reference (fewer than 50 calls on the same model and level): " + ", ".join(
+                f"{x['harness']} {x['model']} {x['level']} ({x['calls']} calls)" for x in harness["skipped"]) + ".")
+        for h, pj in sorted(harness["projection"].items()):
+            r, cmb = pj["robust_effect"], pj["combined_effect"]
+            L.append(f"- **Projection, {h}:** {b} spent {fmt_usd(pj['baseline_per_day'])} per active day on {pj['family']} models before "
+                     f"the split. At the harness effect of the largest cell ({pj['robust_cell']}, {100 * r:+.0f}%) that's "
+                     f"{fmt_usd(-r * pj['baseline_per_day'])}/day; at the combined effect ({100 * cmb:+.0f}%) "
+                     f"{fmt_usd(-cmb * pj['baseline_per_day'])}/day (negative = extra cost).")
+        L += ["", "Not isolated: calls per task. That needs the same task run in both harnesses on the same model and level; "
+              "the per-review medians under \"Model and thinking level\" are the closest comparison.", ""]
+    if levels:
+        L += ["## Model and thinking level", "",
+              "Cost depends on the model and its thinking level as much as on the harness. "
+              "Compare like with like before crediting or blaming a harness.", "",
+              "| period | harness | model | level | calls | $ | $/call | output tok/call | units | median $/unit | median calls/unit |",
+              "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|"]
+        for r in sorted(levels["rows"], key=lambda r: (r["period"] != "before", r["model"], LEVEL_ORDER.get(r["level"], 8), r["harness"])):
+            if r["usd"] < 0.5:
+                continue
+            L.append(f"| {r['period']} | {r['harness']} | {r['model']} | {r['level']} | {r['calls']:,} | {fmt_usd(r['usd'])} | "
+                     f"{fmt_usd(r['usd_per_call'])} | {r['out_per_call']:,.0f} | {r['units']} | {fmt_usd(r['median_usd_unit'])} | "
+                     f"{fmt_n(r['median_calls_unit'])} |")
+        if levels["gemini_compare"]:
+            L += ["", "### Gemini: low vs medium vs high thinking", "",
+                  "| model | level | calls | $ | $/call | output tok/call | input tok/call | units | median $/unit | median calls/unit |",
+                  "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+            for g in levels["gemini_compare"]:
+                for lv in ("minimal", "low", "medium", "high", "xhigh", "max"):
+                    x = g["levels"].get(lv)
+                    if x:
+                        L.append(f"| {g['model']} | {lv} | {x['calls']:,} | {fmt_usd(x['usd'])} | {fmt_usd(x['usd_per_call'])} | "
+                                 f"{x['out_per_call']:,.0f} | {x['in_per_call']:,.0f} | {x['units']} | {fmt_usd(x['median_usd_unit'])} | "
+                                 f"{fmt_n(x['median_calls_unit'])} |")
+            L.append("")
+            for g in levels["gemini_compare"]:
+                for st in g["steps"]:
+                    a_, b_ = g["levels"][st["from"]], g["levels"][st["to"]]
+                    if not st["enough"]:
+                        L.append(f"- **{g['model']} {st['from']} → {st['to']}**: too few calls to compare "
+                                 f"({a_['calls']:,} {st['from']}, {b_['calls']:,} {st['to']}; need {MIN_LEVEL_CALLS} each).")
+                        continue
+                    L.append(f"- **{g['model']} {st['from']} → {st['to']}**: per call {fmt_usd(a_['usd_per_call'])} → "
+                             f"{fmt_usd(b_['usd_per_call'])}, output tokens {a_['out_per_call']:,.0f} → {b_['out_per_call']:,.0f}, "
+                             f"median calls per unit {fmt_n(a_['median_calls_unit'])} → {fmt_n(b_['median_calls_unit'])}. "
+                             f"The extra thinking alone cost at least **{fmt_usd(st['direct_thinking_usd'])}** of the "
+                             f"{fmt_usd(b_['usd'])} spent at {st['to']}.")
+            L += ["", "The per-unit and per-call medians compare whatever each level was used for. If medium only ran "
+                  "small helper steps, it will look cheaper than it would on the same task; the thinking estimate above "
+                  "is the conservative number.", ""]
+    L += ["## Method", "",
+          "- **Units of work** come from the working directory of each session. Worktrees named `<repo>-<login>-prNNNN`, "
+          "`<repo>-review-prNNNN`, `<repo>-pr-NNNN` or `<repo>-<login>-NNNN` are PR reviews. Worktrees containing a ticket "
+          f"key ({', '.join(a.ticket_prefix or ['eng'])}-NNNN) are authored work"
+          + (", counted only if `gh` shows a merged PR from a branch with that key" if gh_ok else
+             " (merge status not checked: `--no-gh` or gh unavailable)") +
+          ". Sessions in the repo root itself are coordination (Hub, triage, ad-hoc), counted per active day. "
+          "Everything else is \"other\" and stays out of the headline. Subagent sessions count toward the unit of their own cwd.",
+          f"- Repo roots detected: {', '.join('`' + os.path.basename(r) + '`' for r in sorted(roots)) or 'none'}.",
+          "- **Counterfactual**: each after-period unit is priced at the baseline median for its kind"
+          + (f"; authored PRs are size-adjusted with a log-log fit on changed lines (r={fit[2]:.2f})" if use_fit else
+             (f" (a size fit on changed lines was too weak to use, r={fit[2]:.2f})" if fit else "")) +
+          ". The interval comes from 2,000 bootstrap resamples of the baseline units.",
+          "- **agy usage** is decoded from protobuf in `conversations/*.db` (`gen_metadata` 1.4: field 2 uncached input, "
+          "5 cache read, 3 output incl. thinking). The mapping is inferred from the data, not documented. agy turns carry "
+          "the conversation start time.", ""]
+    L += ["## Caveats", "",
+          f"- **Small after window**: {len(ad)} active days. Rerun as data accumulates; read every after figure with its n.",
+          "- **Model mix changed over time.** The baseline was already multi-model inside pi (Opus, Sonnet, Haiku and Gemini "
+          "subagents), so \"single harness\" is not \"single model\".",
+          "- **Tokenizers differ across vendors**, so compare dollars, not raw token counts.",
+          "- **List prices only.** Committed-use or negotiated discounts would scale both sides, but not equally across vendors.",
+          "- **Work mix differs.** The after period may be heavier in reviews or lighter in authoring; that's why the comparison is per unit.",
+          "- **Coordination overhead counts against agent-swap.** Hub relays and cross-harness handoffs land in coordination days.",
+          "- Quality, wall-clock time and rework aren't measured."]
+    if excluded:
+        L.append("- Non-baseline harness use before the split is kept out of the baseline: "
+                 + ", ".join(f"{h} {fmt_usd(v)}" for h, v in excluded.items()) + ".")
+    if unpriced:
+        L.append("- No price row (tokens counted, $0): " + ", ".join(f"{m} ({n/1e6:.1f}M tok)" for m, n in unpriced.most_common()) + ".")
+    return "\n".join(L) + "\n"
+
+
+if __name__ == "__main__":
+    sys.exit(main())
