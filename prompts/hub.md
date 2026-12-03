@@ -10,6 +10,7 @@ Request: $ARGUMENTS
 
 ## Start
 
+0. **Model:** the Hub runs on Sonnet (the latest) at thinking `low`: its work is relaying, launching from the tables below and running scripts, so Opus and higher thinking cost more without helping. {{OWNER}} starts it with the `hub` shell function (overlay `env.zsh`). If `$PI_MODEL` is not a Sonnet model or `$PI_REASONING_LEVEL` is not `low`, say so once at the start and give the fix (`hub`, or `/model` and the thinking level in pi), then carry on. Use higher thinking or Opus only when {{OWNER}} asks; for a design opinion, offer an Opus agent instead.
 1. Check that `herdr-app status` answers, which means the window is running. If it doesn't, say so and stop. Never launch bare `herdr-app`, and never stop or restart the app or core.
 2. If the request is empty, show the board (below) and wait. The first board of the day is preceded by the digest (see Daily digest).
 
