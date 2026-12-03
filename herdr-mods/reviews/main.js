@@ -20,12 +20,11 @@ const PR_FIELDS = `
     reviewDecision
     updatedAt
     author { login }
-    reviewRequests(first: 10) {
+    comments(last: 20) {
       nodes {
-        requestedReviewer {
-          ... on User { login }
-          ... on Bot { login }
-        }
+        author { login }
+        body
+        createdAt
       }
     }
     reviews(last: 15) {
@@ -78,34 +77,26 @@ async function querySearch(searchStr) {
   throw lastErr;
 }
 
+const MAXIMUS_APP = "maximus-reviewer";
+const MAXIMUS_MAX_REVIEWS = 5; // Maximus reviews each PR at most this many times
+
 function parsePR(n) {
   if (!n || !n.number) return null;
   const threads = n.reviewThreads?.nodes ?? [];
   const unresolvedCount = threads.filter((x) => !x.isResolved).length;
 
-  const requestedLogins = new Set(
-    (n.reviewRequests?.nodes ?? [])
-      .map((r) => r?.requestedReviewer?.login)
-      .filter(Boolean)
+  // Maximus reviews come from the maximus-reviewer app and are requested by a PR comment starting a line with
+  // `/maximus review`. A request newer than the latest Maximus review (or with no review yet) shows as pending.
+  const isMaximus = (login) => (login ?? "").toLowerCase().replace(/\[bot\]$/, "") === MAXIMUS_APP;
+  const botReviews = (n.reviews?.nodes ?? []).filter((r) => isMaximus(r?.author?.login));
+  const lastReviewAt = botReviews.reduce((m, r) => (r?.submittedAt > m ? r.submittedAt : m), "");
+  const botRequested = (n.comments?.nodes ?? []).some(
+    (c) => /^\/maximus review(-anyway)?\b/m.test(c?.body ?? "") && !isMaximus(c?.author?.login) && c.createdAt > lastReviewAt
   );
-  const reviews = n.reviews?.nodes ?? [];
-  const botReviews = reviews.filter((r) => {
-    const login = (r?.author?.login ?? "").toLowerCase();
-    return login === "{{PR_REVIEWER}}" || login === "{{PR_REVIEWER}}-app";
-  });
-  const botRequested = requestedLogins.has("{{PR_REVIEWER}}") || requestedLogins.has("{{PR_REVIEWER}}-app");
   let bot = null; // "done" | "pending" | null
-  if (botReviews.length > 0) {
-    const latest = botReviews[botReviews.length - 1];
-    // If requested again AND the latest review was on an older commit, show pending
-    if (botRequested && latest?.commit?.oid && n.headRefOid && latest.commit.oid !== n.headRefOid) {
-      bot = "pending";
-    } else {
-      bot = "done";
-    }
-  } else if (botRequested) {
-    bot = "pending";
-  }
+  if (botRequested) bot = "pending";
+  else if (botReviews.length > 0) bot = "done";
+  const botReviewCount = botReviews.length;
 
   const rollup = n.commits?.nodes?.[0]?.commit?.statusCheckRollup;
   const ciRaw = rollup?.state ?? null;
@@ -134,6 +125,7 @@ function parsePR(n) {
     author: n.author?.login || "",
     unresolvedCount,
     bot,
+    botReviewCount,
     ci,
     deploying,
   };
@@ -277,6 +269,7 @@ export default class Reviews extends View {
   }
 
   reaskBot(pr, cx) {
+    if (pr.botReviewCount >= MAXIMUS_MAX_REVIEWS) return;
     const key = `bot:${pr.number}`;
     if (this.busy[key]) return;
     this.busy[key] = true;
@@ -285,15 +278,15 @@ export default class Reviews extends View {
     cx.spawn(async (cx) => {
       try {
         const r = await exec("gh", [
-          "pr", "edit", String(pr.number),
+          "pr", "comment", String(pr.number),
           "--repo", REPO,
-          "--add-reviewer", "{{PR_REVIEWER}}",
+          "--body", "/maximus review",
         ]);
         if (r.code !== 0) throw new Error((r.stderr || r.stdout || `exit ${r.code}`).trim());
         pr.bot = "pending";
-        notify({ title: `Requested review from {{PR_REVIEWER}} on #${pr.number}`, body: pr.title, timeout: 3000 });
+        notify({ title: `Asked Maximus to review #${pr.number}`, body: pr.title, timeout: 3000 });
       } catch (e) {
-        notify({ title: `Re-request review failed (#${pr.number})`, body: String(e?.message || e), level: "error" });
+        notify({ title: `Asking Maximus failed (#${pr.number})`, body: String(e?.message || e), level: "error" });
       } finally {
         delete this.busy[key];
         cx.notify();
@@ -567,6 +560,7 @@ export default class Reviews extends View {
     else if (pr.ci === "fail") { ciLabel = "CI ✕"; ciColor = t.ansi1; }
 
     const askingBot = Boolean(this.busy[`bot:${pr.number}`]);
+    const capped = pr.botReviewCount >= MAXIMUS_MAX_REVIEWS;
     const merging = Boolean(this.busy[`merge:${pr.number}`]);
     const triaging = Boolean(this.busy[`triage:${pr.number}`]);
     const reviewing = Boolean(this.busy[`review:${pr.number}`]);
@@ -649,10 +643,10 @@ export default class Reviews extends View {
             el.child(this.renderChip(`chip-open-${section}-${pr.number}`, `${pr.unresolvedCount} open`, t.foreground, chipBg))
           )
           .when(pr.bot === "done", (el) =>
-            el.child(this.renderChip(`chip-max-${section}-${pr.number}`, "{{PR_REVIEWER}} ✓", t.ansi2, chipBg))
+            el.child(this.renderChip(`chip-max-${section}-${pr.number}`, "Maximus ✓", t.ansi2, chipBg))
           )
           .when(pr.bot === "pending", (el) =>
-            el.child(this.renderChip(`chip-max-${section}-${pr.number}`, "{{PR_REVIEWER}} …", t.working, chipBg))
+            el.child(this.renderChip(`chip-max-${section}-${pr.number}`, "Maximus …", t.working, chipBg))
           )
           .when((section === "review" || section === "search") && Boolean(pr.author), (el) =>
             el.child(this.renderChip(`chip-author-${section}-${pr.number}`, `@${pr.author}`, t.muted, chipBg))
@@ -675,8 +669,8 @@ export default class Reviews extends View {
                   .child(
                     this.renderActionBtn(
                       `act-max-${pr.number}`,
-                      askingBot ? "Asking…" : "Re-ask {{PR_REVIEWER}}",
-                      askingBot,
+                      askingBot ? "Asking…" : capped ? `Max reviews (${MAXIMUS_MAX_REVIEWS})` : "Ask Maximus",
+                      askingBot || capped,
                       t,
                       (_e, cx) => this.reaskBot(pr, cx)
                     )

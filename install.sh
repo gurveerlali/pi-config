@@ -118,6 +118,12 @@ do_render() { # do_render <file|tree> <src> <dst> [extra files appended to a fil
   if ! "${RENDER[@]}" "$kind" "$src" "$tmp" ${extra[@]+"${extra[@]}"}; then
     say ERROR "$dst: could not render $src"; rm -rf "$tmp"; drift=1; return
   fi
+  # Files a tree builds or generates on the live side (listed in <src>/.generated, one name per line) are carried
+  # over into the new tree so a re-render never drops them, and they don't count as drift.
+  if [[ $kind == tree && -f "$src/.generated" && -d "$dst" && ! -L "$dst" ]]; then
+    local g
+    while read -r g; do [[ -n "$g" && -e "$dst/$g" ]] && cp -pR "$dst/$g" "$tmp/$g"; done < "$src/.generated"
+  fi
   local state
   if [[ ! -e "$dst" && ! -L "$dst" ]]; then state=absent
   elif points_into "$dst" "$REPO"; then state=oldlink                 # a link into this repo from an older install
@@ -145,6 +151,10 @@ do_render() { # do_render <file|tree> <src> <dst> [extra files appended to a fil
       fi ;;
   esac
   if [[ $kind == tree ]]; then
+    if [[ -f "$tmp/render-diagram.swift" && ! -e "$tmp/render-diagram" ]]; then   # dunce's renderer is built, not committed
+      if command -v swiftc >/dev/null; then swiftc -O "$tmp/render-diagram.swift" -o "$tmp/render-diagram" 2>/dev/null && say built "$dst/render-diagram" || say WARN "swiftc failed; $dst/render-diagram not built"
+      else say WARN "no swiftc; $dst/render-diagram not built"; fi
+    fi
     [[ -e "$dst" || -L "$dst" ]] && backup_move "$dst"
     mv "$tmp" "$dst"
   else
