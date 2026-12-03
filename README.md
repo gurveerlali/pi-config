@@ -50,7 +50,6 @@ Anything replaced is first copied or moved to `<repo>/../pi-config-backup-<times
 | `BRANCH_PREFIX` | branches are `<prefix>/<ticket>-<topic>` |
 | `MAIN_REPO` | `owner/name` of your main GitHub repo |
 | `REPO_ROOT` | its main checkout (`~/name`); worktrees are `<REPO_ROOT>-<ticket>` |
-| `PR_REVIEWER` | reviewer or bot the `reviews` Herdr mod tracks; empty skips that mod |
 | `LINEAR_WORKSPACE` | Linear workspace slug for the `linear-project-graph` skill; empty skips the skill |
 | `CONFIG_REPO`, `OVERLAY_REPO` | repos `bootstrap.sh` clones |
 | `POST_CLONE_CMD` | run in `REPO_ROOT` after cloning (e.g. `mise trust && mise run setup`) |
@@ -67,7 +66,7 @@ Built in: `{{HOME}}`, `{{REPO_NAME}}` (basename of `REPO_ROOT`), `{{REPO_DIR}}` 
 | `extensions/notes.ts` | `~/.pi/agent/extensions/notes.ts` | rendered |
 | `skills/tidy`, `skills/linear-project-graph`, `skills/project-burndown` | `~/.pi/agent/skills/…` | rendered directories |
 | `skills/tla-spec-review` | `~/.pi/agent/skills/…` | linked directory |
-| `herdr-mods/{dunce,reviews,wtsearch}` | `~/.config/herdr-app/mods/<mod>` | rendered (`dunce`, `reviews`) or linked (`wtsearch`). `reviews` is skipped while `PR_REVIEWER` is empty |
+| `herdr-mods/{dunce,reviews,wtsearch}` | `~/.config/herdr-app/mods/<mod>` | rendered (`dunce`, `reviews`) or linked (`wtsearch`) |
 | `claude/themes`, `claude/bin/pi-statusline.py` | `~/.claude/…` | linked |
 
 | Overlay path | Live path |
