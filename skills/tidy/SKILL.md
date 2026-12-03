@@ -15,8 +15,8 @@ Commands: `herdr-app --skill` (window) and `hc --skill` (terminals). Never use t
 - **Merged and closed PRs are always removed** ({{OWNER}}'s instruction, hub.md "Cleanup"), even when dirty or holding commits the PR head lacks. Nothing is lost silently: uncommitted changes are stashed first and the deleted branch's SHA is reported. The only such worktree left alone is one whose space has an agent `working` right now; the next run takes it. Never `--force`. Never touch `{{REPO_ROOT}}` itself.
 - **No state files.** Build everything fresh each run.
 - **ARC is never renamed or retagged**, even if its branch has a PR. Archived = the space's folder is a line in `~/.pi/agent/hub/archived-worktrees.txt`.
-- **Group parents (`herdr.group`) are never renamed or moved by tidy; members are sorted within their group.** A space whose terminal carries `herdr.group=<its own name>` (e.g. `<project>`) is a group parent: never rename it and leave its kind tag alone. A space whose terminal carries `herdr.group=<parent name>` is a group member: rename and retag it by the normal rules, and sort it among its group's members (step 5); the `spaces-kind` sidebar mod nests members under their parent. Check labels with `hc get <terminal>`.
-- The hub's own space (folder `{{REPO_ROOT}}`, named `{{REPO_NAME}}`) stays first, gets no kind tag, and is never renamed.
+- **Group parents (`herdr.group`) are never renamed or moved by tidy; members are sorted within their group.** A space whose terminal carries `herdr.group=<its own name>` (e.g. `<project>`) is a group parent: never rename it and leave its kind tag alone (project hubs carry `HUB`). A space whose terminal carries `herdr.group=<parent name>` is a group member: rename and retag it by the normal rules, and sort it among its group's members (step 5); the `spaces-kind` sidebar mod nests members under their parent. Check labels with `hc get <terminal>`.
+- The hub's own space (folder `{{REPO_ROOT}}`, named `{{REPO_NAME}}`) stays first, carries the `HUB` kind tag (set by hand; tidy never changes it), and is never renamed.
 
 ## 1. Gather
 
@@ -57,7 +57,7 @@ After any removal, run `git -C {{REPO_ROOT}} worktree prune`, then continue with
 
 | Kind | Test | Space name |
 |---|---|---|
-| hub | folder `{{REPO_ROOT}}`, name `{{REPO_NAME}}` | unchanged, no tag |
+| hub | folder `{{REPO_ROOT}}`, name `{{REPO_NAME}}` | unchanged, tag `HUB` (never changed by tidy) |
 | ARC | folder in archive list | unchanged |
 | REV | branch `{{BRANCH_PREFIX}}/review-<login>-pr<n>` | `<login><n>` (login lowercased, strip chars outside `[a-z0-9_-]`) |
 | PR | branch has an OPEN or MERGED PR (ignore CLOSED) | `<PR number>` |
@@ -83,7 +83,7 @@ herdr-app do space.rename '{"id":"<space>","name":"4968"}'
 Every terminal in every tab of the space, not just the first. Skip terminals whose id is null in `herdr-app ls`. Skip if `hc get` already shows the right value.
 
 ```sh
-hc label <terminal> herdr.kind=<PR|ENG|REV|TSK|ARC>
+hc label <terminal> herdr.kind=<PR|ENG|REV|TSK|ARC>   # HUB is set by hand on group parents; tidy never sets or clears it
 ```
 
 ARC spaces: leave existing tags alone. (If an ARC space has no tag at all, report it rather than tag it.)
