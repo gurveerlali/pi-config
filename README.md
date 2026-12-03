@@ -64,8 +64,10 @@ Built in: `{{HOME}}`, `{{REPO_NAME}}` (basename of `REPO_ROOT`), `{{REPO_DIR}}` 
 | `AGENTS.md` + overlay `AGENTS.d/*.md` | `~/.agents/AGENTS.md` (`~/.pi/agent/AGENTS.md`, `~/.gemini/AGENTS.md` and `~/.codex/AGENTS.md` link to it) | rendered |
 | `prompts/hub.md`, `prompts/tidy.md` | `~/.pi/agent/prompts/…` | rendered |
 | `extensions/notes.ts` | `~/.pi/agent/extensions/notes.ts` | rendered |
-| `skills/tidy`, `skills/linear-project-graph`, `skills/project-burndown` | `~/.pi/agent/skills/…` | rendered directories |
-| `skills/tla-spec-review` | `~/.pi/agent/skills/…` | linked directory |
+| `skills/tidy`, `skills/linear-project-graph`, `skills/project-burndown` | `~/.agents/skills/…` | rendered directories |
+| `skills/tla-spec-review` | `~/.agents/skills/…` | linked directory |
+| each skill of pi's superpowers package (`~/.pi/agent/git/github.com/obra/superpowers/skills/*`) | `~/.agents/skills/…` | linked directories, so package updates flow through |
+| `~/.claude/skills` | link to `~/.agents/skills` | linked directory |
 | `herdr-mods/{dunce,reviews,wtsearch}` | `~/.config/herdr-app/mods/<mod>` | rendered (`dunce`, `reviews`) or linked (`wtsearch`) |
 | `claude/themes`, `claude/bin/pi-statusline.py` | `~/.claude/…` | linked |
 
@@ -78,7 +80,7 @@ Built in: `{{HOME}}`, `{{REPO_NAME}}` (basename of `REPO_ROOT`), `{{REPO_DIR}}` 
 | `agy/settings.json` | `~/.gemini/antigravity-cli/settings.json` |
 | `herdr-app/{settings.json,keys.json,mods,themes,layouts}` | `~/.config/herdr-app/…`. Herdr's own mods plus personal edits, so they stay private. `mods` stays a real directory with one link per mod, so the app can add mods |
 | `extensions/herdr-agent-state.ts` | `~/.pi/agent/extensions/…` (managed by Herdr; a snapshot) |
-| `agents-skills/{issue-graph,herdr,find-skills}` | `~/.agents/skills/…` (third-party snapshots) |
+| `agents-skills/{issue-graph,herdr,find-skills,gh-stack}` | `~/.agents/skills/…` (third-party snapshots) |
 | `zshrc` | seeded to `~/.zshrc` by `bootstrap.sh` on a new Mac, only if it has no oh-my-zsh setup; the API key line is stripped |
 | `agent-swap/config.local.json` | `~/.config/agent-swap/config.local.json` |
 | `linear-projects.txt` | `~/.config/pi-config/linear-projects.txt` (`name|project-uuid` per line) |
@@ -96,7 +98,6 @@ Overlay files that don't exist are skipped, so a new user can start with just `c
 | `~/.config/herdr-app` runtime (`herdr-app.sock`, `telemetry/`, `data/`, `frame/`, `view.json`, `window.json`, `shared.json`, `seen.json`, `installed.json`, `icons/`, update notes, the app's own `AGENTS.md` and `*.d.ts`) | sockets, state and files the app regenerates |
 | `gpui-kit.d.ts` in every mod, `herdr-mods/dunce/render-diagram` | generated typings and a compiled binary (git-ignored) |
 | `~/.claude` and `~/.gemini/antigravity-cli` runtime (history, projects, sessions, logs, databases) | per-session data |
-| `skills/gh-stack` | third-party skill from [github/gh-stack](https://github.com/github/gh-stack); reinstall from upstream |
 | `~/.ssh` | keys are secrets: password manager, or generate new ones |
 
 `.gitignore` blocks the credential and runtime names as a backstop.
@@ -126,6 +127,8 @@ Tools that write their own config can replace a link with a plain file (an edito
 `PI_AGENT_DIR` redirects the `~/.pi/agent` entries and `PI_CONFIG_OVERLAY` points at an overlay elsewhere. Tests: run it with `HOME=/tmp/scratch` to try it without touching your own files.
 
 ## agent-swap
+
+**One skills home.** Every skill lives in `~/.agents/skills`: pi and agy read it directly, and `~/.claude/skills` is a single link to it, so a skill added there shows up in all three. `./install.sh` fills it (rendered, linked from the core or overlay, or linked from pi's superpowers package), retires the old duplicates in `~/.pi/agent/skills` (backed up first; pi reads both folders and would otherwise see each skill twice), and moves an old `~/.claude/skills` folder aside once everything in it exists in the shared home. pi dedupes by real path, so the superpowers links do not load twice alongside the package. Skills that name pi-only tools (`subagent`, `/handoff`) are shared as they are; Claude Code and agy skip or substitute them. `agent sync` has nothing to link into `~/.claude/skills` once it is that link.
 
 `agent-swap/` (merged in from the former gurveerlali/agent-swap, history kept) links pi skills into Claude Code and agy and shares the rendered `~/.agents/AGENTS.md`. `bootstrap.sh` runs `agent-swap/install.sh`, which links `bin/agent*` into `~/.local/bin` and its skills into `~/.agents/skills`; its machine-specific `config.local.json` lives in your overlay. After changing links, run `agent status` and `agent sync` (a dry run by default).
 
