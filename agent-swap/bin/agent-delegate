@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# agent-delegate: run another harness (claude | pi | agy) headless as a sub-agent and print its answer.
+# Read-only by default. Output is also saved under delegate.log_dir in ~/.config/agent-swap/config.json.
+set -euo pipefail
+
+CONF_DIR="${AGENT_SWAP_CONFIG_DIR:-$HOME/.config/agent-swap}"
+CONF="$CONF_DIR/config.json"; LOCAL_CONF="$CONF_DIR/config.local.json"
+die() { echo "agent-delegate: $*" >&2; exit 2; }
+command -v jq >/dev/null || die "jq is required"
+[[ -f "$CONF" ]] || die "missing config $CONF (run install.sh)"
+if [[ -f "$LOCAL_CONF" ]]; then CONF_JSON="$(jq -s '.[0] * .[1]' "$CONF" "$LOCAL_CONF")"; else CONF_JSON="$(cat "$CONF")"; fi
+cfg() { jq -r "$@" <<<"$CONF_JSON"; }
+harr() { cfg --arg h "$1" --arg k "$2" '(.harnesses[$h][$k] // [])[]'; }
+
+usage() {
+  cat <<'EOF'
+Usage: agent-delegate --to <claude|pi|agy> [options] "task brief"
+       some-command | agent-delegate --to claude "task brief"   (stdin is appended as context)
+
+Options:
+  --to H          harness to run (required)
+  --write         allow edits (default: read-only / plan mode)
+  --model M       model for the sub-agent (passed as --model)
+  --timeout S     seconds before the sub-agent is killed (default from config, 900)
+  --cwd DIR       directory to run in (default: current)
+  --json          ask for JSON output (claude/agy: --output-format json, pi: --mode json)
+  --dry-run       print the command, do not run it
+  -- ARGS...      extra args passed straight to the harness
+
+Exit codes: harness exit code; 2 usage/guard errors; 142 timeout.
+EOF
+}
+
+to=""; write=0; model=""; timeout=""; cwd=""; json=0; dry=0; extra=(); brief=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --to) to="${2:-}"; shift 2 ;;
+    --to=*) to="${1#--to=}"; shift ;;
+    --write) write=1; shift ;;
+    --readonly) write=0; shift ;;
+    --model) model="${2:-}"; shift 2 ;;
+    --timeout) timeout="${2:-}"; shift 2 ;;
+    --cwd) cwd="${2:-}"; shift 2 ;;
+    --json) json=1; shift ;;
+    --dry-run) dry=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; extra=("$@"); break ;;
+    *) brief="${brief:+$brief }$1"; shift ;;
+  esac
+done
+
+[[ -n "$to" ]] || { usage >&2; exit 2; }
+[[ "$(cfg --arg h "$to" '.harnesses | has($h)')" == true ]] || die "unknown harness '$to'"
+BIN="$(cfg --arg h "$to" '.harnesses[$h].bin')"
+command -v "$BIN" >/dev/null || die "$to ($BIN) is not installed"
+
+depth="${AGENT_DELEGATE_DEPTH:-0}"
+max="$(cfg '.delegate.max_depth // 1')"
+(( depth < max )) || die "delegation depth $depth reached max $max; answer yourself instead of delegating again"
+[[ -n "${AGENT_HARNESS_ACTIVE:-}" && "$AGENT_HARNESS_ACTIVE" == "$to" ]] && \
+  echo "agent-delegate: note: delegating to the same harness ($to)" >&2
+
+if [[ ! -t 0 ]]; then
+  ctx="$(cat)"
+  [[ -n "$ctx" ]] && brief="$brief"$'\n\n<context>\n'"$ctx"$'\n</context>'
+fi
+[[ -n "${brief// /}" ]] || die "empty task brief"
+
+timeout="${timeout:-$(cfg '.delegate.timeout_seconds // 900')}"
+logdir="$(cfg '.delegate.log_dir // "~/.local/state/agent-swap/delegations"')"; logdir="${logdir/#\~/$HOME}"
+mkdir -p "$logdir"
+log="$logdir/$(date +%Y%m%d-%H%M%S)-$to.md"
+
+# headless flag goes last, right before the brief (agy's -p takes the prompt as its value)
+cmd=("$BIN")
+while IFS= read -r a; do cmd+=("$a"); done < <(harr "$to" ephemeral)
+if [[ $write == 1 ]]; then mode=write; else mode=readonly; fi
+while IFS= read -r a; do cmd+=("$a"); done < <(harr "$to" "$mode")
+while IFS= read -r a; do cmd+=("$a"); done < <(harr "$to" delegate_extra)
+[[ -n "$model" ]] && cmd+=(--model "$model")
+if [[ $json == 1 ]]; then
+  if [[ "$to" == pi ]]; then cmd+=(--mode json); else cmd+=(--output-format json); fi
+fi
+cmd+=(${extra[@]+"${extra[@]}"})
+while IFS= read -r a; do cmd+=("$a"); done < <(harr "$to" headless)
+cmd+=("$brief")
+
+# env vars to strip from the child (delegate.unset_env), e.g. a terminal multiplexer's pane id
+unset_args=()
+while IFS= read -r v; do [[ -n "$v" ]] && unset_args+=(-u "$v"); done < <(cfg '(.delegate.unset_env // [])[]')
+
+if [[ $dry == 1 ]]; then
+  printf 'cwd: %s\n' "${cwd:-$PWD}"
+  [[ ${#unset_args[@]} -gt 0 ]] && { printf 'env:'; printf ' %s' "${unset_args[@]}"; echo; }
+  printf 'exec:'; printf ' %q' "${cmd[@]}"; echo; exit 0
+fi
+
+[[ -n "$cwd" ]] && cd "$cwd"
+# per-harness env from config (e.g. agy: AGY_ADC_AUTH=1)
+while IFS=$'\t' read -r k v; do [[ -n "$k" ]] && export "$k=$v"; done < <(cfg --arg h "$to" '(.harnesses[$h].env // {}) | to_entries[] | "\(.key)\t\(.value)"')
+{
+  echo "# delegation to $to ($mode) at $(date '+%Y-%m-%d %H:%M:%S')"
+  echo "cwd: $PWD"
+  echo "from: ${AGENT_HARNESS_ACTIVE:-unknown}"
+  echo; echo "## Brief"; echo "$brief"; echo; echo "## Output"
+} > "$log"
+
+# child env: count depth, mark active harness, drop delegate.unset_env
+set +e
+env ${unset_args[@]+"${unset_args[@]}"} \
+  AGENT_DELEGATE_DEPTH=$((depth + 1)) AGENT_HARNESS_ACTIVE="$to" \
+  perl -e 'alarm shift @ARGV; exec @ARGV or die "exec failed: $!\n"' "$timeout" "${cmd[@]}" </dev/null 2>"$log.stderr" | tee -a "$log"
+rc=${PIPESTATUS[0]}
+set -e
+if [[ -s "$log.stderr" ]]; then
+  [[ $rc != 0 ]] && tail -20 "$log.stderr" >&2
+  { echo; echo "## stderr"; cat "$log.stderr"; } >> "$log"
+fi
+rm -f "$log.stderr"
+[[ $rc == 142 ]] && echo "agent-delegate: $to timed out after ${timeout}s" >&2
+echo "exit: $rc" >> "$log"
+echo "agent-delegate: $to exit $rc; transcript $log" >&2
+exit "$rc"

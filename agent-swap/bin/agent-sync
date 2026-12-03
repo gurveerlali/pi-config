@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""agent-sync: keep instructions, skills, prompts and MCP aligned across claude, pi and agy.
+
+Rules (additive only):
+  * Dry run by default. --apply creates the missing links/files. Nothing is ever deleted or overwritten.
+  * Instructions: one source (sync.instructions_source, ~/.pi/agent/AGENTS.md). Claude gets a
+    ~/.claude/CLAUDE.md that @imports it plus a section for Claude-only overrides; other harnesses get
+    a symlink. An existing file that does not import/link the source is reported, never changed.
+  * Skills and prompts: a name present in only one place is symlinked into the harnesses that cannot
+    see it. A name present in two places with different content is a CONFLICT: reported, untouched.
+  * MCP: servers missing from a harness are listed with the command to add them; --apply-mcp adds them.
+  * Projects: inside a git repo, protected repos (sync.protected_repos) are report-only. Elsewhere the
+    CLAUDE.md <-> AGENTS.md bridge is offered and created only with --apply.
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import filecmp
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+CONF_DIR = Path(os.environ.get("AGENT_SWAP_CONFIG_DIR", HOME / ".config/agent-swap"))
+STATE_DIR = HOME / ".local/state/agent-swap"
+MANIFEST = STATE_DIR / "sync-manifest.json"
+BEGIN = "<!-- agent-sync:begin (managed; edit the source file, not this block) -->"
+END = "<!-- agent-sync:end -->"
+
+
+def x(p: str | None) -> Path | None:
+    return Path(os.path.expanduser(p)) if p else None
+
+
+class Report:
+    def __init__(self, apply: bool, quiet: bool):
+        self.apply, self.quiet = apply, quiet
+        self.counts = {"ok": 0, "todo": 0, "done": 0, "conflict": 0, "skip": 0, "info": 0, "error": 0}
+        self.created: list[str] = []
+
+    def line(self, kind: str, msg: str):
+        self.counts[kind] += 1
+        if not self.quiet:
+            print(f"  [{kind}] {msg}")
+
+    def section(self, title: str):
+        if not self.quiet:
+            print(f"\n{title}")
+
+
+def deep_merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def load_config() -> dict:
+    """config.json deep-merged with config.local.json (objects merge, arrays/scalars replace)."""
+    with open(CONF_DIR / "config.json") as f:
+        cfg = json.load(f)
+    local = CONF_DIR / "config.local.json"
+    if local.exists():
+        with open(local) as f:
+            cfg = deep_merge(cfg, json.load(f))
+    return cfg
+
+
+def installed(h: dict) -> bool:
+    return shutil.which(h["bin"]) is not None
+
+
+def same_content(a: Path, b: Path) -> bool:
+    if a.is_dir() and b.is_dir():
+        return dir_hash(a) == dir_hash(b)
+    if a.is_file() and b.is_file():
+        return filecmp.cmp(a, b, shallow=False)
+    return False
+
+
+def dir_hash(d: Path) -> str:
+    h = hashlib.sha256()
+    for p in sorted(d.rglob("*")):
+        if p.is_file() and ".git" not in p.parts:
+            h.update(str(p.relative_to(d)).encode())
+            h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def symlink(link: Path, target: Path, rep: Report, label: str):
+    if rep.apply:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target)
+        rep.created.append(str(link))
+        rep.line("done", f"{label}: linked {link} -> {target}")
+    else:
+        rep.line("todo", f"{label}: would link {link} -> {target}")
+
+
+# ---------------- instructions ----------------
+def sync_instructions(cfg: dict, harnesses: dict, rep: Report):
+    rep.section("Instructions")
+    src = x(cfg["sync"]["instructions_source"])
+    if not src or not src.exists():
+        rep.line("skip", f"instructions source {src} does not exist; set sync.instructions_source in config.local.json")
+        return
+    for name, h in harnesses.items():
+        path = x(h.get("instructions"))
+        if not path:
+            continue
+        if path.resolve() == src.resolve():
+            rep.line("ok", f"{name}: {path} is the source")
+            continue
+        if not installed(h) and not path.parent.exists():
+            rep.line("skip", f"{name}: not installed")
+            continue
+        if path.name == "CLAUDE.md":  # Claude supports @imports; keep a Claude-only overrides area
+            imp = "@" + str(src).replace(str(HOME), "~", 1)
+            if path.exists():
+                text = path.read_text()
+                if imp in text or f"@{src}" in text:
+                    rep.line("ok", f"{name}: {path} imports {imp}")
+                else:
+                    rep.line("conflict", f"{name}: {path} exists without '{imp}'. Add that line yourself to share rules.")
+                continue
+            body = (f"{BEGIN}\n# Shared instructions (source: {src}; synced by agent-sync)\n{imp}\n{END}\n\n"
+                    "# Claude-only overrides\n\n"
+                    "Rules here apply to Claude Code only. Shared rules live in the file imported above.\n"
+                    "Where the shared rules mention tools another harness has and Claude Code lacks, "
+                    "use the Claude Code equivalent or skip them.\n")
+            if rep.apply:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body)
+                rep.created.append(str(path))
+                rep.line("done", f"{name}: created {path} importing {imp}")
+            else:
+                rep.line("todo", f"{name}: would create {path} importing {imp}")
+        else:
+            if path.is_symlink() and path.resolve() == src.resolve():
+                rep.line("ok", f"{name}: {path} -> {src}")
+            elif path.exists() or path.is_symlink():
+                rep.line("conflict", f"{name}: {path} exists and is not a link to {src}; left as is")
+            else:
+                symlink(path, src, rep, name)
+
+
+# ---------------- skills / prompts ----------------
+def collect(dirpath: Path | None, kind: str) -> dict[str, Path]:
+    out: dict[str, Path] = {}
+    if not dirpath or not dirpath.is_dir():
+        return out
+    for e in sorted(dirpath.iterdir()):
+        if e.name.startswith("."):
+            continue
+        if kind == "skill":
+            if e.is_dir() and (e / "SKILL.md").exists():
+                out[e.name] = e
+        else:
+            if e.suffix == ".md" and e.is_file():
+                out[e.stem] = e
+    return out
+
+
+def sync_named(cfg: dict, harnesses: dict, rep: Report, kind: str):
+    key = "skills" if kind == "skill" else "prompts"
+    rep.section("Skills" if kind == "skill" else "Prompts / slash commands")
+    exclude = set(cfg["sync"].get(f"exclude_{key}", []))
+    shared = collect(HOME / ".agents/skills", kind) if kind == "skill" else {}
+    per_h: dict[str, dict[str, Path]] = {}
+    for name, h in harnesses.items():
+        per_h[name] = collect(x(h.get(key)), kind)
+    broken = []
+    for name, h in harnesses.items():
+        d = x(h.get(key))
+        if d and d.is_dir():
+            broken += [str(e) for e in d.iterdir() if e.is_symlink() and not e.exists()]
+    for b in broken:
+        rep.line("info", f"broken symlink left alone: {b}")
+
+    names = sorted(set(shared) | {n for m in per_h.values() for n in m})
+    for n in names:
+        if n in exclude:
+            rep.line("skip", f"{n}: excluded (sync.exclude_{key})")
+            continue
+        locs = [(hn, p) for hn, m in per_h.items() for k, p in m.items() if k == n]
+        if n in shared:
+            locs.append(("~/.agents", shared[n]))
+        reals: dict[Path, str] = {}
+        for owner, p in locs:
+            reals.setdefault(p.resolve(), owner)
+        distinct = list(reals)
+        first = distinct[0]
+        if any(not same_content(first, other) for other in distinct[1:]):
+            where = ", ".join(f"{o}:{p}" for p, o in reals.items())
+            rep.line("conflict", f"{n}: different versions at {where}; nothing changed")
+            continue
+        for hn, h in harnesses.items():
+            visible = n in per_h[hn] or (h.get("reads_shared_skills") and n in shared)
+            if visible:
+                continue
+            if not installed(h):
+                rep.line("skip", f"{n}: {hn} not installed")
+                continue
+            d = x(h.get(key))
+            if not d:
+                continue
+            target = d / (n if kind == "skill" else f"{n}.md")
+            if target.exists() or target.is_symlink():
+                rep.line("conflict", f"{n}: {target} exists but is not a valid {kind}; left as is")
+                continue
+            symlink(target, first, rep, f"{kind} {n} -> {hn}")
+        if all(n in per_h[hn] or (harnesses[hn].get("reads_shared_skills") and n in shared)
+               for hn in harnesses if installed(harnesses[hn])):
+            rep.line("ok", f"{n}: visible to all installed harnesses")
+    if kind == "prompt" and "agy" in harnesses and not rep.quiet:
+        print("  note: agy workflows may not expand $ARGUMENTS/$1 the way pi and Claude do.")
+
+
+# ---------------- MCP ----------------
+def read_json_loose(p: Path) -> dict:
+    if not p.exists():
+        return {}
+    t = p.read_text()
+    if not t.strip():
+        return {}
+    try:
+        return json.loads(t)
+    except json.JSONDecodeError:
+        t = re.sub(r"/\*.*?\*/", "", t, flags=re.S)
+        t = re.sub(r"(^|\s)//.*$", "", t, flags=re.M)
+        t = re.sub(r",(\s*[}\]])", r"\1", t)
+        return json.loads(t)
+
+
+def add_cmd(hn: str, name: str, spec: dict) -> str:
+    js = json.dumps(spec)
+    if hn == "claude":
+        return f"claude mcp add-json -s user {name} '{js}'"
+    if hn == "pi":
+        if "url" in spec:
+            return f"pi mcp add {name} --url {spec['url']}"
+        env = " ".join(f"--env {k}='{v}'" for k, v in spec.get("env", {}).items())
+        return f"pi mcp add {name} {env} -- {spec.get('command','')} {' '.join(spec.get('args', []))}".replace("  ", " ")
+    if hn == "agy":
+        target = spec.get("url") or spec.get("serverUrl") or spec.get("command", "")
+        env = " ".join(f"--env {k}={v}" for k, v in spec.get("env", {}).items())
+        return f"agy mcp add {env} {name} -- {target} {' '.join(spec.get('args', []))}".replace("  ", " ")
+    return f"# add {name} to {hn}: {js}"
+
+
+def sync_mcp(cfg: dict, harnesses: dict, rep: Report, apply_mcp: bool):
+    rep.section("MCP servers")
+    servers: dict[str, dict[str, dict]] = {}
+    for hn, h in harnesses.items():
+        p = x(h.get("mcp"))
+        if not p:
+            continue
+        try:
+            servers[hn] = read_json_loose(p).get("mcpServers", {}) or {}
+        except Exception as e:  # noqa: BLE001
+            rep.line("error", f"{hn}: cannot read {p}: {e}")
+            servers[hn] = {}
+    union = sorted({n for s in servers.values() for n in s})
+    if not union:
+        rep.line("ok", "no MCP servers configured in any harness (nothing to mirror)")
+        return
+    for n in union:
+        defs = {hn: s[n] for hn, s in servers.items() if n in s}
+        canon = next(iter(defs.values()))
+        if any(json.dumps(d, sort_keys=True) != json.dumps(canon, sort_keys=True) for d in defs.values()):
+            rep.line("conflict", f"{n}: defined differently in {', '.join(defs)}; nothing changed")
+            continue
+        for hn, h in harnesses.items():
+            if hn in defs:
+                continue
+            if not installed(h):
+                rep.line("skip", f"{n}: {hn} not installed")
+                continue
+            cmd = add_cmd(hn, n, canon)
+            if apply_mcp:
+                r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+                rep.line("done" if r.returncode == 0 else "error", f"{n} -> {hn}: {cmd} {r.stderr.strip()}")
+            else:
+                rep.line("todo", f"{n} -> {hn}: {cmd}")
+        if all(hn in defs for hn in harnesses if installed(harnesses[hn])):
+            rep.line("ok", f"{n}: present in all installed harnesses")
+
+
+# ---------------- project ----------------
+def repo_root() -> Path | None:
+    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return Path(r.stdout.strip()) if r.returncode == 0 else None
+
+
+def is_protected(root: Path, cfg: dict) -> bool:
+    for pat in cfg["sync"].get("protected_repos", []):
+        if fnmatch.fnmatch(str(root), os.path.expanduser(pat)):
+            return True
+    return False
+
+
+def sync_project(cfg: dict, harnesses: dict, rep: Report):
+    root = repo_root()
+    if not root or root == HOME:
+        return
+    prot = is_protected(root, cfg)
+    rep.section(f"Project {root}" + ("  [protected: report only]" if prot else ""))
+    claude_md, agents_md, gemini_md = root / "CLAUDE.md", root / "AGENTS.md", root / "GEMINI.md"
+    have = {p.name: p.exists() for p in (claude_md, agents_md, gemini_md)}
+    rep.line("info", "files: " + ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in have.items()))
+    rep.line("info", "claude reads CLAUDE.md; pi reads AGENTS.md or CLAUDE.md; agy reads AGENTS.md/GEMINI.md")
+    skills = root / ".claude/skills"
+    if skills.is_dir():
+        n = len([e for e in skills.iterdir() if (e / "SKILL.md").exists()])
+        flag = cfg["sync"].get("pi_loads_project_claude_resources")
+        rep.line("info", f".claude/skills has {n} skills: claude loads them; pi "
+                 + ("loads them via `agent` (pi_loads_project_claude_resources=true)" if flag
+                    else "does not (set sync.pi_loads_project_claude_resources=true to pass --skill via `agent`)")
+                 + "; agy reads .agents/skills only")
+
+    agy_ok = "agy" in harnesses and installed(harnesses["agy"])
+    if have["CLAUDE.md"] and not have["AGENTS.md"] and not have["GEMINI.md"] and agy_ok:
+        msg = f"agy will not see {claude_md}. Bridge: ln -s CLAUDE.md AGENTS.md (and add AGENTS.md to .git/info/exclude)"
+        if prot:
+            rep.line("todo", msg + "  [protected repo: not done automatically; do it by hand if the repo owners agree]")
+        elif rep.apply:
+            agents_md.symlink_to("CLAUDE.md")
+            rep.created.append(str(agents_md))
+            rep.line("done", f"linked {agents_md} -> CLAUDE.md (not committed; add to .git/info/exclude if wanted)")
+        else:
+            rep.line("todo", msg)
+    if have["AGENTS.md"] and not have["CLAUDE.md"]:
+        msg = f"Claude will not see {agents_md}. Bridge: CLAUDE.md containing '@AGENTS.md'"
+        if prot:
+            rep.line("todo", msg + "  [protected repo: not done automatically; do it by hand if the repo owners agree]")
+        elif rep.apply:
+            claude_md.write_text("@AGENTS.md\n")
+            rep.created.append(str(claude_md))
+            rep.line("done", f"created {claude_md} importing AGENTS.md")
+        else:
+            rep.line("todo", msg)
+    if have["CLAUDE.md"] and have["AGENTS.md"]:
+        if claude_md.resolve() == agents_md.resolve() or "@AGENTS.md" in claude_md.read_text():
+            rep.line("ok", "CLAUDE.md and AGENTS.md are bridged")
+        else:
+            rep.line("info", "CLAUDE.md and AGENTS.md both exist independently; pi/agy may load both")
+
+
+def write_manifest(rep: Report):
+    if not rep.created:
+        return
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    data = read_json_loose(MANIFEST) if MANIFEST.exists() else {"created": []}
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    data["created"] += [{"path": p, "at": stamp} for p in rep.created]
+    MANIFEST.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--apply", action="store_true", help="create missing links/files (never overwrites or deletes)")
+    ap.add_argument("--apply-mcp", action="store_true", help="also add missing MCP servers via each CLI")
+    ap.add_argument("--no-project", action="store_true", help="skip the per-project report")
+    ap.add_argument("--global-only", action="store_true", help="alias for --no-project")
+    ap.add_argument("--summary", action="store_true", help="one-line status (used by `agent status`)")
+    a = ap.parse_args()
+
+    cfg = load_config()
+    harnesses = cfg["harnesses"]
+    rep = Report(apply=a.apply, quiet=a.summary)
+    if not a.summary:
+        print(f"agent-sync ({'APPLY' if a.apply else 'dry run; add --apply to make changes'})")
+        print("harnesses: " + ", ".join(f"{n}{'' if installed(h) else ' (not installed)'}" for n, h in harnesses.items()))
+    sync_instructions(cfg, harnesses, rep)
+    sync_named(cfg, harnesses, rep, "skill")
+    sync_named(cfg, harnesses, rep, "prompt")
+    sync_mcp(cfg, harnesses, rep, a.apply_mcp)
+    if not (a.no_project or a.global_only):
+        sync_project(cfg, harnesses, rep)
+    write_manifest(rep)
+    c = rep.counts
+    tail = f"Sync: {c['ok']} ok, {c['todo']} pending, {c['done']} applied, {c['conflict']} conflicts, {c['skip']} skipped, {c['error']} errors"
+    if c["todo"]:
+        tail += "  -> run `agent sync` to see, `agent sync --apply` to apply"
+    print(("" if a.summary else "\n") + tail)
+    if rep.created and not a.summary:
+        print(f"created entries recorded in {MANIFEST}; run /reload in open pi sessions")
+    return 1 if c["error"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
