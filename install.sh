@@ -282,6 +282,7 @@ retire_pi_skill() {
 ovl models.json "$PI_DIR/models.json"
 ovl settings.json "$PI_DIR/settings.json"
 ovl hub/archived-worktrees.txt "$PI_DIR/hub/archived-worktrees.txt"
+ovl hub/repo-prefixes.json "$PI_DIR/hub/repo-prefixes.json"   # optional: tidy PR-space name prefixes per repo
 ovl notes "$PI_DIR/notes"
 core prompts/hub.md "$PI_DIR/prompts/hub.md"
 core prompts/tidy.md "$PI_DIR/prompts/tidy.md"

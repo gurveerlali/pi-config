@@ -8,9 +8,13 @@ import json, os, re, subprocess
 MAIN_REPO = "{{MAIN_REPO}}"                    # the one repo with ticket (ENG) and review (REV) naming
 MAIN_ROOT = os.path.realpath(os.path.expanduser("{{REPO_ROOT}}"))
 BRANCH_PREFIX = "{{BRANCH_PREFIX}}"
-# PR-space name prefix per repo, by repo directory name. Default is the directory name itself, e.g. `pi-config57`.
-# The main repo's PR spaces are bare numbers. Add an entry here to shorten a long repo name.
-PREFIX_OVERRIDE = {"pi-extensions": "pi-ext"}
+# PR-space name prefix per repo, by repo directory name. Default is the directory name itself (`<repo>57`). The main
+# repo's PR spaces are bare numbers. To shorten a long repo name, add {"<repo dir name>": "<prefix>"} to the personal
+# overlay's hub/repo-prefixes.json (linked to ~/.pi/agent/hub/repo-prefixes.json by install.sh). Optional.
+try:
+    PREFIX_OVERRIDE = json.load(open(os.path.expanduser("~/.pi/agent/hub/repo-prefixes.json")))
+except (OSError, ValueError):
+    PREFIX_OVERRIDE = {}
 
 
 def run(*a, cwd=None):
