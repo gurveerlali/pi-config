@@ -52,7 +52,7 @@ Anything replaced is first copied or moved to `<repo>/../pi-config-backup-<times
 | `REPO_ROOT` | its main checkout (`~/name`); worktrees are `<REPO_ROOT>-<ticket>` |
 | `PR_REVIEWER` | reviewer or bot the `reviews` Herdr mod tracks; empty skips that mod |
 | `LINEAR_WORKSPACE` | Linear workspace slug for the `linear-project-graph` skill; empty skips the skill |
-| `CONFIG_REPO`, `OVERLAY_REPO`, `AGENT_SWAP_REPO` | repos `bootstrap.sh` clones |
+| `CONFIG_REPO`, `OVERLAY_REPO` | repos `bootstrap.sh` clones |
 | `POST_CLONE_CMD` | run in `REPO_ROOT` after cloning (e.g. `mise trust && mise run setup`) |
 | any other `KEY` | usable as `{{KEY}}` in your `AGENTS.d/*.md` |
 
@@ -128,7 +128,7 @@ Tools that write their own config can replace a link with a plain file (an edito
 
 ## agent-swap
 
-agent-swap (optional, a separate repo) links pi skills into Claude Code and agy and shares the rendered `~/.agents/AGENTS.md`. Set `AGENT_SWAP_REPO` in `config.env` and `bootstrap.sh` installs it; its machine-specific `config.local.json` lives in your overlay. After changing links, run `agent status` and `agent sync` (a dry run by default).
+`agent-swap/` (merged in from the former gurveerlali/agent-swap, history kept) links pi skills into Claude Code and agy and shares the rendered `~/.agents/AGENTS.md`. `bootstrap.sh` runs `agent-swap/install.sh`, which links `bin/agent*` into `~/.local/bin` and its skills into `~/.agents/skills`; its machine-specific `config.local.json` lives in your overlay. After changing links, run `agent status` and `agent sync` (a dry run by default).
 
 ## Herdr mods and third-party files
 
@@ -136,7 +136,7 @@ agent-swap (optional, a separate repo) links pi skills into Claude Code and agy 
 
 `dunce/render-diagram` is a compiled binary and `gpui-kit.d.ts` is generated; both are git-ignored. Build the renderer with `swiftc render-diagram.swift -o render-diagram` in `herdr-mods/dunce`.
 
-For the older Herdr (the multiplexer, with plugins linked via `herdr plugin link`), see [gurveerlali/herdr](https://github.com/gurveerlali/herdr): a markdown viewer (`hmd`), a worktree search plugin and a config.
+For the older Herdr (the multiplexer, with plugins linked via `herdr plugin link`), see `herdr/` (merged in from the former gurveerlali/herdr, history kept): a markdown viewer (`hmd`), a worktree search plugin and a config. Link its plugins with `herdr plugin link herdr/md-viewer/plugin` from this repo.
 
 ## Licence
 

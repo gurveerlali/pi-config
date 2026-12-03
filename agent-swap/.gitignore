@@ -1,0 +1,5 @@
+config/config.local.json
+config/pins.json
+*.local.json
+.DS_Store
+__pycache__/

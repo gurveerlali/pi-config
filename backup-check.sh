@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # backup-check.sh: list work that exists only on this machine, i.e. what you would lose if it died today.
-#   ./backup-check.sh        check pi-config, the overlay, agent-swap and every worktree of REPO_ROOT
+#   ./backup-check.sh        check pi-config (agent-swap/ and herdr/ are inside it), the overlay and every worktree of REPO_ROOT
 # Reports, per repo: uncommitted changes, commits on local branches that no remote has, and stashes.
 # Read-only. Exit 1 if anything is at risk. Uses config.env from the overlay for REPO_ROOT.
 set -uo pipefail
@@ -25,7 +25,6 @@ check() { # check <dir> <label>
 
 check "$REPO" "pi-config"
 check "$OVERLAY" "pi-config-personal"
-[[ -e "$HOME/agent-swap/.git" ]] && check "$HOME/agent-swap" "agent-swap"
 
 if [[ -n "$REPO_ROOT" && -e "$REPO_ROOT/.git" ]]; then
   # Commits are shared by all worktrees, so count unpushed commits once on the main checkout.
