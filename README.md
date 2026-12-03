@@ -62,7 +62,7 @@ Built in: `{{HOME}}`, `{{REPO_NAME}}` (basename of `REPO_ROOT`), `{{REPO_DIR}}` 
 
 | Core path | Live path | Kind |
 |---|---|---|
-| `AGENTS.md` + overlay `AGENTS.d/*.md` | `~/.pi/agent/AGENTS.md` | rendered |
+| `AGENTS.md` + overlay `AGENTS.d/*.md` | `~/.agents/AGENTS.md` (`~/.pi/agent/AGENTS.md`, `~/.gemini/AGENTS.md` and `~/.codex/AGENTS.md` link to it) | rendered |
 | `prompts/hub.md`, `prompts/tidy.md` | `~/.pi/agent/prompts/…` | rendered |
 | `extensions/notes.ts` | `~/.pi/agent/extensions/notes.ts` | rendered |
 | `skills/tidy`, `skills/linear-project-graph`, `skills/project-burndown` | `~/.pi/agent/skills/…` | rendered directories |
@@ -128,7 +128,7 @@ Tools that write their own config can replace a link with a plain file (an edito
 
 ## agent-swap
 
-agent-swap (optional, a separate repo) links pi skills into Claude Code and agy and shares the rendered `~/.pi/agent/AGENTS.md`. Set `AGENT_SWAP_REPO` in `config.env` and `bootstrap.sh` installs it; its machine-specific `config.local.json` lives in your overlay. After changing links, run `agent status` and `agent sync` (a dry run by default).
+agent-swap (optional, a separate repo) links pi skills into Claude Code and agy and shares the rendered `~/.agents/AGENTS.md`. Set `AGENT_SWAP_REPO` in `config.env` and `bootstrap.sh` installs it; its machine-specific `config.local.json` lives in your overlay. After changing links, run `agent status` and `agent sync` (a dry run by default).
 
 ## Herdr mods and third-party files
 

@@ -19,6 +19,7 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PI_DIR="${PI_AGENT_DIR:-$HOME/.pi/agent}"
+AGENTS_HOME="${AGENTS_DIR:-$HOME/.agents}"   # harness-neutral home of the shared AGENTS.md (and ~/.agents/skills)
 OVERLAY="${PI_CONFIG_OVERLAY:-$HOME/pi-config-personal}"
 BACKUP="$(dirname "$REPO")/pi-config-backup-$(date +%Y%m%d-%H%M%S)"
 
@@ -202,10 +203,30 @@ ovl_children() {
   for c in "$srcdir"/*/; do c="${c%/}"; ovl "$1/$(basename "$c")" "$dstdir/$(basename "$c")"; done
 }
 
+# agents_link <live path>: point a harness's instructions file straight at the shared $AGENTS_HOME/AGENTS.md.
+# An old rendered copy (a real file) or a link that reaches it only through a chain is moved to $BACKUP first.
+agents_link() {
+  local src="$AGENTS_HOME/AGENTS.md" dst="$1"
+  if [[ $MODE != check && $MODE != uninstall && -e "$src" ]]; then
+    if [[ -f "$dst" && ! -L "$dst" ]]; then
+      backup_move "$dst"; say migrated "$dst (old rendered copy moved to $BACKUP)"
+    elif [[ -L "$dst" && "$(readlink "$dst")" != "$src" ]]; then
+      backup_move "$dst"; say relinked "$dst (was -> $(readlink "$BACKUP/${dst#"$HOME"/}" 2>/dev/null || echo '?'))"
+    fi
+  fi
+  do_link "$src" "$dst"
+}
+
 # ------------------------------------------------------------------ the entries
-# pi (under $PI_DIR; PI_AGENT_DIR redirects)
+# Shared instructions: rendered once to $AGENTS_HOME/AGENTS.md (AGENTS_DIR redirects), then linked into each
+# harness: pi, agy, and Codex if ~/.codex exists. Claude Code @imports it from claude/CLAUDE.md in the overlay.
 agents_extra=(); for f in "$OVERLAY"/AGENTS.d/*.md; do [[ -f "$f" ]] && agents_extra+=("$f"); done
-do_render file "$REPO/AGENTS.md" "$PI_DIR/AGENTS.md" ${agents_extra[@]+"${agents_extra[@]}"}
+do_render file "$REPO/AGENTS.md" "$AGENTS_HOME/AGENTS.md" ${agents_extra[@]+"${agents_extra[@]}"}
+agents_link "$PI_DIR/AGENTS.md"
+agents_link "$HOME/.gemini/AGENTS.md"
+if [[ -d "$HOME/.codex" ]]; then agents_link "$HOME/.codex/AGENTS.md"; fi
+
+# pi (under $PI_DIR; PI_AGENT_DIR redirects)
 ovl models.json "$PI_DIR/models.json"
 ovl settings.json "$PI_DIR/settings.json"
 ovl hub/archived-worktrees.txt "$PI_DIR/hub/archived-worktrees.txt"

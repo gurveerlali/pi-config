@@ -38,7 +38,7 @@ for pr in sorted({t["pr"] for t in d["tickets"] if t["pr"]}):
     if r.returncode != 0:
         sys.exit(f"gh pr view {pr} failed: {r.stderr.strip()}")
     m = json.loads(r.stdout or "{}").get("mergedAt")
-    if m: merged[pr] = dt.date.fromisoformat(m[:10])
+    if m: merged[pr] = dt.datetime.fromisoformat(m.replace("Z", "+00:00")).astimezone().date()  # local day, like today
 
 rows = []
 for t in d["tickets"]:
