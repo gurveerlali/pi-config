@@ -20,6 +20,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PI_DIR="${PI_AGENT_DIR:-$HOME/.pi/agent}"
 AGENTS_HOME="${AGENTS_DIR:-$HOME/.agents}"   # harness-neutral home of the shared AGENTS.md (and ~/.agents/skills)
+SKILLS_HOME="$AGENTS_HOME/skills"            # the one home of every skill: pi and agy read it; ~/.claude/skills links to it
 OVERLAY="${PI_CONFIG_OVERLAY:-$HOME/pi-config-personal}"
 BACKUP="$(dirname "$REPO")/pi-config-backup-$(date +%Y%m%d-%H%M%S)"
 
@@ -236,6 +237,47 @@ agents_link "$PI_DIR/AGENTS.md"
 agents_link "$HOME/.gemini/AGENTS.md"
 if [[ -d "$HOME/.codex" ]]; then agents_link "$HOME/.codex/AGENTS.md"; fi
 
+# ------------------------------------------------------------------ one skills home
+# pi_package_skills <package skills dir>: link each skill of a pi git package into $SKILLS_HOME, so package updates flow through.
+# (pi dedupes by real path, so it does not load these twice: once from the package and once from here.)
+pi_package_skills() {
+  local d="$1" c
+  if [[ ! -d "$d" ]]; then say skip "$d (pi package not installed; run pi once, then re-run ./install.sh)"; return; fi
+  for c in "$d"/*/; do c="${c%/}"; if [[ -f "$c/SKILL.md" ]]; then do_link "$c" "$SKILLS_HOME/$(basename "$c")"; fi; done
+}
+# shared_skills_dir: ~/.claude/skills is one link to $SKILLS_HOME. An old folder is moved to the backup first, but only when
+# every skill in it also exists in $SKILLS_HOME (otherwise it would hide a skill that lives nowhere else).
+shared_skills_dir() {
+  local dst="$HOME/.claude/skills" e missing=""
+  if is_ours "$dst" "$SKILLS_HOME"; then say ok "$dst"; return; fi
+  if [[ $MODE == uninstall ]]; then return; fi
+  if [[ $MODE == check ]]; then
+    if [[ -L "$dst" ]]; then say other "$dst -> $(readlink "$dst")"; elif [[ -e "$dst" ]]; then say stale "$dst (real folder; run ./install.sh to link it to $SKILLS_HOME)"; else say absent "$dst"; fi
+    drift=1; return
+  fi
+  if [[ -d "$dst" ]]; then
+    for e in "$dst"/*; do [[ -e "$e" || -L "$e" ]] || continue; [[ -e "$SKILLS_HOME/$(basename "$e")" ]] || missing+=" $(basename "$e")"; done
+    if [[ -n $missing && $MODE != force ]]; then
+      say REFUSE "$dst has skills that are not in $SKILLS_HOME:$missing. Add them there (or re-run with --force; the old folder is backed up)"
+      drift=1; return
+    fi
+  fi
+  mkdir -p "$(dirname "$dst")"
+  if [[ -e "$dst" || -L "$dst" ]]; then backup_move "$dst"; ln -s "$SKILLS_HOME" "$dst"; say linked "$dst -> $SKILLS_HOME (old one moved to $BACKUP)"
+  else ln -s "$SKILLS_HOME" "$dst"; say linked "$dst -> $SKILLS_HOME"; fi
+}
+# retire_pi_skill <name>: pi reads $SKILLS_HOME too, so drop the copy in $PI_DIR/skills (it would be a duplicate).
+# Only a link or an identical copy goes (to the backup), and only once $SKILLS_HOME has the skill.
+retire_pi_skill() {
+  local n="$1" old="$PI_DIR/skills/$1" new="$SKILLS_HOME/$1"
+  if [[ $MODE == uninstall ]]; then return; fi
+  if [[ ! -e "$old" && ! -L "$old" ]]; then return; fi
+  if [[ $MODE == check ]]; then say stale "$old (duplicate of $new; run ./install.sh to retire it)"; drift=1; return; fi
+  if [[ ! -e "$new" ]]; then say skip "$old (not in $SKILLS_HOME, kept)"; return; fi
+  if [[ -L "$old" || $MODE == force ]] || same "$old" "$new"; then backup_move "$old"; say retired "$old (moved to $BACKUP; $new replaces it)"
+  else say REFUSE "$old differs from $new. Compare: diff -r $old $new ; or re-run with --force"; drift=1; fi
+}
+
 # pi (under $PI_DIR; PI_AGENT_DIR redirects)
 ovl models.json "$PI_DIR/models.json"
 ovl settings.json "$PI_DIR/settings.json"
@@ -245,11 +287,6 @@ core prompts/hub.md "$PI_DIR/prompts/hub.md"
 core prompts/tidy.md "$PI_DIR/prompts/tidy.md"
 core extensions/notes.ts "$PI_DIR/extensions/notes.ts"
 ovl extensions/herdr-agent-state.ts "$PI_DIR/extensions/herdr-agent-state.ts"   # managed by herdr; snapshot kept in the overlay
-core skills/tidy "$PI_DIR/skills/tidy"
-core skills/tla-spec-review "$PI_DIR/skills/tla-spec-review"
-core skills/project-burndown "$PI_DIR/skills/project-burndown"
-if grep -Eq '^LINEAR_WORKSPACE="?[^" #]' "$CONFIG"; then core skills/linear-project-graph "$PI_DIR/skills/linear-project-graph"
-else say skip "linear-project-graph skill (LINEAR_WORKSPACE is empty in config.env)"; fi
 
 # Claude Code. CLAUDE.md holds agent-sync's managed block; agent-sync writes through the link and never replaces it.
 ovl claude/settings.json "$HOME/.claude/settings.json"
@@ -270,10 +307,20 @@ ovl_children herdr-app/mods "$HOME/.config/herdr-app/mods"   # Herdr's shipped m
 ovl herdr-app/themes "$HOME/.config/herdr-app/themes"
 ovl herdr-app/layouts "$HOME/.config/herdr-app/layouts"
 
-# Shared agent skills (agent-swap/ in this repo owns delegate and plan-handoff). Third-party snapshots live in the overlay.
-ovl agents-skills/issue-graph "$HOME/.agents/skills/issue-graph"
-ovl agents-skills/herdr "$HOME/.agents/skills/herdr"
-ovl agents-skills/find-skills "$HOME/.agents/skills/find-skills"
+# Skills: one home, ~/.agents/skills. pi and agy read it directly and ~/.claude/skills links to it. agent-swap/ owns delegate
+# and plan-handoff. Third-party snapshots live in the overlay. Superpowers comes from pi's git package.
+core skills/tidy "$SKILLS_HOME/tidy"
+core skills/tla-spec-review "$SKILLS_HOME/tla-spec-review"
+core skills/project-burndown "$SKILLS_HOME/project-burndown"
+if grep -Eq '^LINEAR_WORKSPACE="?[^" #]' "$CONFIG"; then core skills/linear-project-graph "$SKILLS_HOME/linear-project-graph"
+else say skip "linear-project-graph skill (LINEAR_WORKSPACE is empty in config.env)"; fi
+ovl agents-skills/issue-graph "$SKILLS_HOME/issue-graph"
+ovl agents-skills/herdr "$SKILLS_HOME/herdr"
+ovl agents-skills/find-skills "$SKILLS_HOME/find-skills"
+ovl agents-skills/gh-stack "$SKILLS_HOME/gh-stack"
+pi_package_skills "$PI_DIR/git/github.com/obra/superpowers/skills"
+for n in gh-stack linear-project-graph tidy project-burndown tla-spec-review; do retire_pi_skill "$n"; done
+shared_skills_dir
 
 # agent-swap and pi-config's own settings
 ovl agent-swap/config.local.json "$HOME/.config/agent-swap/config.local.json"
