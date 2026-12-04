@@ -26,7 +26,7 @@ Request: $ARGUMENTS
 
 1. **Identify.**
    - For a PR: `gh pr view <n> --json number,title,headRefName,baseRefName,author,state,isDraft`.
-   - For a ticket: `linear_get_issue`.
+   - For a ticket: `linear_get_issue` (pi) or `linear issue <ID>` (the CLI, e.g. when launching a Claude Code or agy agent).
    - Pick a short topic of 2–3 words.
 2. **Reuse before creating.** Check `git -C {{REPO_ROOT}} worktree list` and `herdr-app ls`.
    - If a worktree already has that PR's branch, or one for that ticket, use it.

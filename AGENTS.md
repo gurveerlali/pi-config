@@ -29,6 +29,13 @@ These rules apply when working in `{{REPO_ROOT}}` or any of its worktrees. Setti
   - Use `herdr worktree remove --workspace <id>` for herdr-managed ones, `git worktree remove <dir>` otherwise.
   - Never use `--force` on a worktree with uncommitted changes without asking.
 
+## Linear
+
+- In pi, use the `linear_*` tools (`linear_get_issue`, `linear_create_issue`, `linear_update_issue`, `linear_add_comment`).
+- In Claude Code and agy there are no `linear_*` tools. Use the `linear` CLI instead (JSON output; `linear help` lists every command): `linear issue <ID>`, `linear create-issue --title ... --team <KEY> [--project ...] [--label ...]`, `linear update-issue <ID> ...`, `linear comment <ID> <body>`, `linear link <A> <type> <B>`.
+- If `linear me` fails with "Authentication required", the shell's `LINEAR_API_KEY` is bad or stale. Tell {{OWNER}} so they can fix it. Don't ask the Hub to file tickets for you.
+- Ticket filing is part of your job. Don't hand it to another agent.
+
 ## Planning: TLA+ review of design specs
 
 - In the brainstorming flow, after the spec self-review and before asking me to review the written spec (and so before writing-plans), invoke the `tla-spec-review` skill. It decides whether the design needs a model (concurrent actors, read-then-act, shared workflow IDs, cross-retry invariants) and otherwise records a one-line skip in the spec.
