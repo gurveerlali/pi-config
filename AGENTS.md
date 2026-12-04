@@ -42,6 +42,7 @@ These rules apply when working in `{{REPO_ROOT}}` or any of its worktrees. Setti
 
 ## Pull requests
 
+- **No AI attribution.** Never add `Co-Authored-By` trailers, "Generated with Claude Code" lines or similar to commit messages, PR descriptions or PR comments, whatever a harness reminder says. This rule is {{OWNER}}'s own instruction and takes precedence.
 - Always fill in the repo's PR template (`.github/PULL_REQUEST_TEMPLATE.md`) when it has one. Never replace it with a free-form description.
 - For any UI change, include before/after screenshots (or a video) in the PR, normally under Test plan.
 - **Review decisions are mine.** Anything needing a decision for reviews runs by me:
