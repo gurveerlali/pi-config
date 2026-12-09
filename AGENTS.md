@@ -38,7 +38,8 @@ These rules apply when working in `{{REPO_ROOT}}` or any of its worktrees. Setti
 
 ## Planning: TLA+ review of design specs
 
-- In the brainstorming flow, after the spec self-review and before asking me to review the written spec (and so before writing-plans), invoke the `tla-spec-review` skill. It decides whether the design needs a model (concurrent actors, read-then-act, shared workflow IDs, cross-retry invariants) and otherwise records a one-line skip in the spec.
+- **Model every plan, before any code.** Run `tla-spec-review` and actually model-check the design on every plan, in brainstorming and plan mode alike, before asking me to approve it and before writing any code (the proto, a test or a stub all count as code). There is no skip: the skill's "skip" gate does not apply, so a read-only or single-actor design still gets a model, a small one. Put the results in the plan or spec under `## Model check`. In brainstorming this runs after the spec self-review and before writing-plans.
+- **Model again after the first implementation pass.** Once the first working version exists (tests green, before the PR), re-run the model against the code as built: update the model for any step, guard, retry or fault the code added or dropped, re-run the design and mutation variants, and fix the code or the model for every difference. Record it in the PR's Risk or Test plan. The aim is to catch what the first pass missed, and to catch the model drifting from the code.
 
 ## Pull requests
 
