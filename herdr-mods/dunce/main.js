@@ -234,6 +234,20 @@ export default class Dunce extends View {
     });
   }
 
+  copyOneSentence(cx) {
+    const text = this.data?.oneSentence;
+    if (!text) return;
+    cx.spawn(async () => {
+      try {
+        const r = await exec("sh", ["-c", 'printf "%s" "$1" | pbcopy', "copy", text]);
+        if (r.code !== 0) throw new Error(r.stderr || "pbcopy failed");
+        notify({ title: "Copied summary", body: text, timeout: 2200 });
+      } catch (e) {
+        notify({ title: "Copy failed", body: String(e), level: "error" });
+      }
+    });
+  }
+
   renderDiagramCard(label, diagram, t) {
     if (!diagram?.path) return null;
     const zoom = Number(settings()?.zoom) || 1;
@@ -453,7 +467,30 @@ export default class Dunce extends View {
               .child(
                 v_flex()
                   .gap(8)
-                  .child(div().text_size(17).font_medium().text_color(t.foreground).child("In one sentence"))
+                  .child(
+                    h_flex()
+                      .gap(6)
+                      .items_center()
+                      .child(div().text_size(17).font_medium().text_color(t.foreground).child("In one sentence"))
+                      .when(Boolean(this.data.oneSentence), (r) =>
+                        r.child(
+                          div()
+                            .id("dunce-copy-sentence")
+                            .size(24)
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(6)
+                            .text_color(t.muted)
+                            .cursor_pointer()
+                            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                            .on_mouse_down("left", stop)
+                            .on_click((_e, cx) => this.copyOneSentence(cx))
+                            .child(svg("mods/dunce/copy.svg").size(14))
+                        )
+                      )
+                  )
                   .child(div().text_size(14).text_color(t.foreground).child(this.data.oneSentence || ""))
               )
               .when((this.data.bullets ?? []).length > 0, (e) =>
