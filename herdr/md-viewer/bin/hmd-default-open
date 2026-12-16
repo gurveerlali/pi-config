@@ -1,14 +1,24 @@
 #!/usr/bin/env bash
-# hmd-default-open <file>...: what hmd.app (the macOS default .md app) runs for each opened file.
-# A herdr client attached to a terminal -> open in herdr via hmd-open and bring iTerm forward.
-# Otherwise, or if hmd-open fails -> the fallback editor (never plain `open`, which would loop back here).
+# hmd-default-open <file>...: invoked by hmd.app (the macOS default .md app) for each opened file.
+# If herdr-app is running, opens the file in the current herdr-app window via hmd-open and raises Herdr.
+# Otherwise, or if hmd-open fails, opens the fallback editor (never plain `open`, which would loop).
+set -uo pipefail
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+here="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")" && pwd)"
 FALLBACK="${HMD_FALLBACK_APP:-Visual Studio Code}"
-attached() { ps -axo tty=,comm= | awk '$1 != "??" && $2 ~ /(^|\/)herdr$/ {f=1} END {exit !f}'; }
+log() { [ "${HMD_DEBUG:-0}" = 1 ] && echo "$(date +%T) $*" >> /tmp/hmd-open.log || true; }
+
+# `herdr-app status` talks only to the running window (never launches a new instance).
+herdr_app_running() {
+  command -v herdr-app >/dev/null 2>&1 && herdr-app status >/dev/null 2>&1
+}
+
 for f in "$@"; do
-  echo "$(date +%T) default-open: $f" >> /tmp/hmd-open.log
-  if attached && hmd-open "$f"; then
-    open -a iTerm
+  log "default-open: $f"
+  if herdr_app_running && "$here/hmd-open" "$f"; then
+    # Herdr is already confirmed running; `open -a Herdr` only raises the current window.
+    [ "${HMD_NO_RAISE:-0}" = 1 ] || open -a Herdr
   else
     open -a "$FALLBACK" "$f"
   fi

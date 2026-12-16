@@ -1,23 +1,151 @@
 #!/usr/bin/env bash
-# hmd [--tab] [--down] <file.md>: open a live-reloading rendered view in a new herdr pane
-# beside the caller (or a new tab). Falls back to rendering inline outside herdr.
+# hmd [--tab] [--down] [--pane <id>] [--space <id>] [--no-focus] <file.md>:
+# Open a live-reloading rendered markdown view in the current herdr-app window
+# beside the caller (or in a new tab). Falls back to rendering inline outside herdr-app.
 set -euo pipefail
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
 here="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")" && pwd)"
-mode=split dir=right
-while [ $# -gt 0 ]; do case $1 in --tab) mode=tab;; --down) dir=down;; *) break;; esac; shift; done
-[ $# -eq 1 ] || { echo "usage: hmd [--tab] [--down] <file.md>" >&2; exit 2; }
+mode=split
+dir=right
+target_pane="${HMD_TARGET_PANE:-}"
+target_space="${HMD_TARGET_SPACE:-}"
+no_focus=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --tab) mode=tab ;;
+    --down) dir=down ;;
+    --pane) shift; target_pane="${1:-}" ;;
+    --space) shift; target_space="${1:-}" ;;
+    --no-focus) no_focus=1 ;;
+    --) shift; break ;;
+    -*) echo "usage: hmd [--tab] [--down] [--pane <id>] [--space <id>] [--no-focus] <file.md>" >&2; exit 2 ;;
+    *) break ;;
+  esac
+  shift
+done
+
+[ $# -eq 1 ] || { echo "usage: hmd [--tab] [--down] [--pane <id>] [--space <id>] [--no-focus] <file.md>" >&2; exit 2; }
 file="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 [ -f "$file" ] || { echo "hmd: no such file: $1" >&2; exit 1; }
-[ "${HERDR_ENV:-}" = 1 ] || exec "$here/hmd-view" "$file"
-H="${HERDR_BIN_PATH:-herdr}"
-if [ $mode = tab ]; then
-  out=$("$H" tab create --workspace "${HERDR_WORKSPACE_ID:?}" --cwd "$(dirname "$file")" --label "$(basename "$file")" --focus)
-  pane=$(printf '%s' "$out" | python3 -c 'import sys,json;r=json.load(sys.stdin)["result"];print((r.get("root_pane") or r["pane"])["pane_id"])')
-else
-  out=$("$H" pane split "${HERDR_PANE_ID:---current}" --direction $dir --cwd "$(dirname "$file")" --no-focus)
-  pane=$(printf '%s' "$out" | python3 -c 'import sys,json;print(json.load(sys.stdin)["result"]["pane"]["pane_id"])')
+
+HAPP="${HERDR_APP_BIN:-$(command -v herdr-app 2>/dev/null || true)}"
+if [ -z "$HAPP" ] || ! status_json="$("$HAPP" status 2>/dev/null)"; then
+  exec "$here/hmd-view" "$file"
 fi
-"$H" pane rename "$pane" "md:$(basename "$file")" >/dev/null || true
-q=$(printf '%q' "$file")
-"$H" pane run "$pane" "$here/hmd-view $q; exit" >/dev/null
-echo "hmd: $file -> pane $pane"
+
+# Resolve target pane, space, and JSON argv cleanly against the running herdr-app window
+# (respecting HERDR_APP_HOME; never calling the retired `herdr` CLI).
+resolved_vars="$(HAPP="$HAPP" STATUS_JSON="$status_json" TARGET_PANE="$target_pane" TARGET_SPACE="$target_space" \
+  VIEWER="$here/hmd-view" FILE="$file" \
+  python3 -c '
+import json, os, shlex, subprocess
+
+happ = os.environ["HAPP"]
+status = json.loads(os.environ["STATUS_JSON"])
+pane = os.environ.get("TARGET_PANE") or ""
+space = os.environ.get("TARGET_SPACE") or ""
+hc_tid = os.environ.get("HC_TERMINAL_ID") or ""
+
+ls = json.loads(subprocess.check_output([happ, "ls"], text=True))
+
+def find_by_pane(pid):
+    for sp in ls.get("spaces", []):
+        for tb in sp.get("tabs", []):
+            for tm in tb.get("terminals", []):
+                if tm.get("pane") == pid:
+                    return pid, sp.get("id", "")
+    return "", ""
+
+def find_by_terminal(tid):
+    for sp in ls.get("spaces", []):
+        for tb in sp.get("tabs", []):
+            for tm in tb.get("terminals", []):
+                if tm.get("terminal") == tid:
+                    return tm.get("pane", ""), sp.get("id", "")
+                for sub in tm.get("sub_agents", []):
+                    if sub.get("terminal") == tid:
+                        return tm.get("pane", ""), sp.get("id", "")
+    return "", ""
+
+if pane:
+    if not space:
+        _, found_space = find_by_pane(pane)
+        space = found_space or status.get("space") or ""
+elif hc_tid:
+    found_pane, found_space = find_by_terminal(hc_tid)
+    pane = found_pane or status.get("focused_pane") or ""
+    space = space or found_space or status.get("space") or ""
+else:
+    pane = status.get("focused_pane") or ""
+    space = space or status.get("space") or ""
+
+argv_json = json.dumps([os.environ["VIEWER"], os.environ["FILE"]])
+print("resolved_pane=" + shlex.quote(pane))
+print("resolved_space=" + shlex.quote(space))
+print("argv_json=" + shlex.quote(argv_json))
+')"
+eval "$resolved_vars"
+
+label="md:$(basename "$file")"
+
+if [ "$mode" = tab ] || [ -z "$resolved_pane" ]; then
+  args=(do tab.new --name "$label" --folder "$(dirname "$file")" --argv "$argv_json")
+  [ -n "$resolved_space" ] && args+=(--space "$resolved_space")
+  [ "$no_focus" = 1 ] && args+=(--focus false)
+  out="$("$HAPP" "${args[@]}")"
+  echo "hmd: $file -> tab ($label) ${out}"
+else
+  # Snapshot pane IDs in the target space before split so we can name the new pane cleanly.
+  before_ls="$("$HAPP" ls 2>/dev/null || echo '{}')"
+  out="$("$HAPP" do pane.split --direction "$dir" --pane "$resolved_pane" --argv "$argv_json")"
+  after_ls="$("$HAPP" ls 2>/dev/null || echo '{}')"
+  new_pane="$(OUT="$out" BEFORE="$before_ls" AFTER="$after_ls" TARGET_SPACE="$resolved_space" \
+    python3 -c '
+import json, os
+
+def extract_pane(raw):
+    try:
+        d = json.loads(raw)
+    except Exception:
+        return ""
+    if isinstance(d, dict):
+        for k in ("pane", "pane_id", "id"):
+            v = d.get(k)
+            if isinstance(v, str) and v.startswith("p"):
+                return v
+    return ""
+
+p = extract_pane(os.environ.get("OUT", ""))
+if p:
+    print(p)
+    raise SystemExit
+
+def panes_in(raw, space_id):
+    try:
+        d = json.loads(raw)
+    except Exception:
+        return set()
+    out = set()
+    for sp in d.get("spaces", []):
+        if space_id and sp.get("id") != space_id:
+            continue
+        for tb in sp.get("tabs", []):
+            for tm in tb.get("terminals", []):
+                if tm.get("pane"):
+                    out.add(tm["pane"])
+    return out
+
+sp = os.environ.get("TARGET_SPACE", "")
+added = panes_in(os.environ.get("AFTER", "{}"), sp) - panes_in(os.environ.get("BEFORE", "{}"), sp)
+if len(added) == 1:
+    print(next(iter(added)))
+')"
+  if [ -n "$new_pane" ]; then
+    "$HAPP" do pane.rename --pane "$new_pane" --name "$label" >/dev/null 2>&1 || true
+    echo "hmd: $file -> pane $new_pane ($label)"
+  else
+    echo "hmd: $file -> split of $resolved_pane ($label)"
+  fi
+fi

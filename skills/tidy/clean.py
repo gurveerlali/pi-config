@@ -4,6 +4,7 @@
 --dry-run changes nothing (it only runs read-only git/gh/hc/herdr-app commands and a fetch of the PR head).
 A repo's main checkout cannot be removed by `git worktree remove`: its space is closed and the folder and branch stay.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json, os, re, sys
 from tidylib import *
 
@@ -13,13 +14,18 @@ SKIP = [a for a in args if not a.startswith("--")]
 H = os.path.expanduser("~")
 sh = out
 
+spaces_ = spaces()
+# Resolve repos across all spaces in parallel.
+folders = [s.get("folder") for s in spaces_]
+with ThreadPoolExecutor(max_workers=min(12, max(1, len(folders)))) as pool:
+    resolved_repos = list(pool.map(repo_for, folders))
+
 by_folder = {}   # realpath folder -> [(space id, name, terminals)]
 repos = {}       # repo root -> Repo (only repos that have a space)
-for s in spaces():
+for s, r in zip(spaces_, resolved_repos):
     f = s.get("folder")
     if not f:
         continue
-    r = repo_for(f)
     if r is None:
         print("NOTGIT", s["name"], f.replace(H, "~"), "(not a git repo; left alone)")
         continue
@@ -27,28 +33,74 @@ for s in spaces():
     by_folder.setdefault(real(f), []).append((s["id"], s["name"], terminals(s)))
 
 
-def find_pr(r, w):
-    p, b = w["path"], w["branch"]
-    if not r.slug:
+def review_pr_num(r, w):
+    if not r.is_main:
         return None
-    m = (re.match(rf"{BRANCH_PREFIX}/review-[^/]+-pr(\d+)", b or "") or re.search(r"-pr(\d+)$", p)) if r.is_main else None
-    if m:
-        return json.loads(sh("gh", "pr", "view", m.group(1), "--repo", r.slug, "--json", "number,state,headRefOid") or "null")
-    if b:
-        l = json.loads(sh("gh", "pr", "list", "--repo", r.slug, "--head", b, "--state", "all", "--json", "number,state,headRefOid") or "[]")
-        return max(l, key=lambda x: x["number"]) if l else None
-    return None
+    p, b = w["path"], w["branch"]
+    m = re.match(rf"{BRANCH_PREFIX}/review-[^/]+-pr(\d+)", b or "") or re.search(r"-pr(\d+)$", p)
+    return int(m.group(1)) if m else None
 
 
-for r in repos.values():
-    for w in r.worktrees():
+# Pre-fetch worktrees and batch GitHub PR lookups per repo in parallel.
+def _load_repo_prs(r):
+    wts = r.worktrees()
+    if not r.slug:
+        return wts, {}, {}
+    pr_nums = []
+    branches = []
+    for w in wts:
+        p, b = w["path"], w["branch"]
+        main_co = r.is_main_checkout(p)
+        if main_co and r.is_main:
+            continue
+        if main_co and (not b or b in (r.default_branch, "main", "master")):
+            continue
+        n = review_pr_num(r, w)
+        if n is not None:
+            pr_nums.append(n)
+        elif b and b not in (r.default_branch, "main", "master"):
+            branches.append(b)
+    by_num, by_br = batch_repo_prs(r.slug, pr_nums, branches)
+    return wts, by_num, by_br
+
+
+repo_list = list(repos.values())
+with ThreadPoolExecutor(max_workers=min(6, max(1, len(repo_list)))) as pool:
+    repo_data = dict(zip([r.root for r in repo_list], pool.map(_load_repo_prs, repo_list)))
+
+# Collect terminals of candidate spaces whose PR is merged/closed so we can batch `hc get`.
+cand_terms = set()
+for r in repo_list:
+    wts, by_num, by_br = repo_data[r.root]
+    for w in wts:
+        p, b = w["path"], w["branch"]
+        main_co = r.is_main_checkout(p)
+        if main_co and r.is_main:
+            continue
+        if main_co and (not b or b in (r.default_branch, "main", "master")):
+            continue
+        n = review_pr_num(r, w)
+        pr = by_num.get(n) if n is not None else ((by_br.get(b) or [None])[0] if b else None)
+        if not pr or pr["state"] == "OPEN":
+            continue
+        if any(p.endswith(x) for x in SKIP):
+            continue
+        for x in by_folder.get(real(p), []):
+            cand_terms.update(x[2])
+
+hc_info = batch_hc_get(cand_terms)
+
+for r in repo_list:
+    wts, by_num, by_br = repo_data[r.root]
+    for w in wts:
         p, b = w["path"], w["branch"]
         main_co = r.is_main_checkout(p)
         if main_co and r.is_main:
             continue                                   # never touch the hub's own checkout
         if main_co and (not b or b in (r.default_branch, "main", "master")):
             continue                                   # a default branch has no PR of its own
-        pr = find_pr(r, w)
+        n = review_pr_num(r, w)
+        pr = by_num.get(n) if n is not None else ((by_br.get(b) or [None])[0] if b else None)
         if not pr or pr["state"] == "OPEN":
             continue
         sp = by_folder.get(real(p), [])
@@ -58,7 +110,7 @@ for r in repos.values():
         if any(p.endswith(x) for x in SKIP):
             print("ASK", name, shown, tag)
             continue
-        ag = [(json.loads(sh("hc", "get", t) or "{}").get("status") or {}).get("state") for x in sp for t in x[2]]
+        ag = [(hc_info.get(t, {}).get("status") or {}).get("state") for x in sp for t in x[2]]
         if "working" in ag:
             print("KEEP working", name, shown, tag)
             continue

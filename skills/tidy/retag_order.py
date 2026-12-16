@@ -2,6 +2,7 @@
 
   retag_order.py [--dry-run]     --dry-run only reads; it prints the renames, tags and order it would apply
 """
+from concurrent.futures import ThreadPoolExecutor
 import json, os, re, sys
 from tidylib import *
 
@@ -9,29 +10,67 @@ DRY = "--dry-run" in sys.argv[1:]
 H = MAIN_ROOT
 arch = {real(l.strip()) for l in open(os.path.expanduser('~/.pi/agent/hub/archived-worktrees.txt')) if l.strip()}
 spaces_ = spaces()
+
+# Inspect each space's repo + branch and every terminal's hc labels in parallel.
+all_terms = [t for s in spaces_ for t in terminals(s)]
+
+
+def _inspect_space(s):
+    f = s['folder']
+    repo = repo_for(f) if f and os.path.isdir(f) else None
+    br, rc = '', 1
+    if repo is not None:
+        br = out('git', '-C', f, 'branch', '--show-current')
+        rc = 0 if br else run('git', '-C', f, 'rev-parse', '--git-dir')[0]
+    return repo, br, rc
+
+
+with ThreadPoolExecutor(max_workers=12) as pool:
+    f_hc = pool.submit(batch_hc_get, all_terms)
+    space_git = list(pool.map(_inspect_space, spaces_))
+    hc_data = f_hc.result()
+
+# Collect all non-review branches per repo slug to batch GitHub PR lookups.
+branches_by_slug = {}
+for s, (repo, br, rc) in zip(spaces_, space_git):
+    f = s['folder']
+    if not f or not os.path.isdir(f) or repo is None or rc != 0 or not br or not repo.slug:
+        continue
+    if real(f) == H and s['name'] == '{{REPO_NAME}}':
+        continue
+    if real(f) in arch:
+        continue
+    if repo.is_main and re.match(rf'{BRANCH_PREFIX}/review-(.+)-pr(\d+)$', br):
+        continue
+    if br in (repo.default_branch, 'main', 'master'):
+        continue
+    branches_by_slug.setdefault(repo.slug, set()).add(br)
+
+prs_by_slug = {}
+if branches_by_slug:
+    with ThreadPoolExecutor(max_workers=min(6, len(branches_by_slug))) as pool:
+        futs = {slug: pool.submit(batch_repo_prs, slug, (), brs) for slug, brs in branches_by_slug.items()}
+        prs_by_slug = {slug: fut.result()[1] for slug, fut in futs.items()}
+
 res = []
-for s in spaces_:
+for s, (repo, br, rc) in zip(spaces_, space_git):
     f = s['folder']; terms = terminals(s)
     r = dict(id=s['id'], name=s['name'], folder=f, terms=terms)
-    repo = repo_for(f) if f and os.path.isdir(f) else None
     if f and real(f) == H and s['name'] == '{{REPO_NAME}}': r.update(kind='hub', target='{{REPO_NAME}}')
     elif f and real(f) in arch: r.update(kind='ARC', target=s['name'])
     elif not f or not os.path.isdir(f): r.update(kind='SKIP', why='folder gone')
     elif repo is None: r.update(kind='SKIP', why='not a git repo')
     else:
         r['repo'] = repo
-        br, rc = out('git', '-C', f, 'branch', '--show-current'), run('git', '-C', f, 'rev-parse', '--git-dir')[0]
         if rc != 0 or not br: r.update(kind='SKIP', why='git unreadable or detached HEAD (mid-rebase?)')
         else:
             m = re.match(rf'{BRANCH_PREFIX}/review-(.+)-pr(\d+)$', br) if repo.is_main else None
             if m:
                 login = re.sub(r'[^a-z0-9_-]', '', m.group(1).lower()); r.update(kind='REV', num=int(m.group(2)), target=f'{login}{m.group(2)}')
             else:
-                prs = []
-                if repo.slug:
-                    prs = json.loads(out('gh', 'pr', 'list', '--head', br, '--state', 'all', '--json', 'number,state', '--repo', repo.slug) or '[]')
-                    prs = [p for p in prs if p['state'] in ('OPEN', 'MERGED')]
-                if prs: r.update(kind='PR', num=prs[0]['number'], target=repo.pr_name(prs[0]['number']))
+                prs = [p for p in ((prs_by_slug.get(repo.slug) or {}).get(br) or []) if p.get('state') in ('OPEN', 'MERGED')] if repo.slug else []
+                if prs:
+                    r.update(kind='PR', num=prs[0]['number'], target=repo.pr_name(prs[0]['number']))
                 else:
                     m = re.match(rf'{BRANCH_PREFIX}/[a-z]+-(\d+)', br) if repo.is_main else None
                     if m: r.update(kind='ENG', num=int(m.group(1)), target=m.group(1))
@@ -41,7 +80,7 @@ for s in spaces_:
                         else:
                             m = re.match(rf'{BRANCH_PREFIX}/task-(.+)', br); t = 'task-' + (m.group(1) if m else re.sub(rf'^{re.escape(repo.name)}-(task-)?', '', os.path.basename(f.rstrip('/'))))
                         r.update(kind='TSK', target=t)
-    L = {t: (json.loads(out('hc', 'get', t) or '{}').get('labels') or {}) for t in terms}
+    L = {t: (hc_data.get(t, {}).get('labels') or {}) for t in terms}
     r['labels'] = {t: l.get('herdr.kind') for t, l in L.items()}
     g = next((l.get('herdr.group') for l in L.values() if l.get('herdr.group')), None)
     if g and g == s['name']: r['group'] = 'parent'
@@ -73,15 +112,21 @@ order = [r['id'] for r in tgt]; moves = 0; p = -1
 if DRY:
     now = [x for x in cur if x in order]
 else:
+    allnow = list(cur)
     for p in range(5):
         changed = False
         for i, sid in enumerate(order):
-            allnow = [s['id'] for s in spaces()]
             now = [x for x in allnow if x in order]
             if sid not in now or i >= len(now): continue
             if now.index(sid) != i:
-                run('herdr-app', 'do', 'space.move', json.dumps({"id": sid, "index": allnow.index(now[i]) + 1})); changed = True; moves += 1
-        now = [x for x in [s['id'] for s in spaces()] if x in order]
+                dst = allnow.index(now[i])
+                run('herdr-app', 'do', 'space.move', json.dumps({"id": sid, "index": dst + 1}))
+                allnow.remove(sid)
+                allnow.insert(dst, sid)
+                changed = True; moves += 1
+        if changed:
+            allnow = [s['id'] for s in spaces()]
+        now = [x for x in allnow if x in order]
         if now == order or not changed: break
 # group members: sort within their group, directly under the parent
 parents = {r['name']: r['id'] for r in res if r.get('group') == 'parent'}
@@ -89,15 +134,19 @@ for gname, pid in parents.items():
     mem = [r for r in res if r.get('group') == 'member:' + gname and r['kind'] != 'SKIP']
     mem.sort(key=key)
     if not DRY:
+        allnow = [s['id'] for s in spaces()]
         for p2 in range(3):
             changed = False
             for i, r in enumerate(mem):
-                allnow = [s['id'] for s in spaces()]
                 if pid not in allnow or r['id'] not in allnow: continue
                 want = allnow.index(pid) + 1 + i
                 if allnow.index(r['id']) != want:
-                    run('herdr-app', 'do', 'space.move', json.dumps({"id": r['id'], "index": want + 1})); changed = True; moves += 1
+                    run('herdr-app', 'do', 'space.move', json.dumps({"id": r['id'], "index": want + 1}))
+                    allnow.remove(r['id'])
+                    allnow.insert(min(want, len(allnow)), r['id'])
+                    changed = True; moves += 1
             if not changed: break
+            allnow = [s['id'] for s in spaces()]
     log.append(f"group {gname}: " + " ".join(r['target'] for r in mem))
 names = {r['id']: r['target'] for r in tgt}
 final = spaces_ if DRY else spaces()
