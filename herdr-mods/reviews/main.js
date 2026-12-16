@@ -3,12 +3,31 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, run, openOverlay, exec, hc, home, theme, notify } from "herdr";
+import { spaces, run, openOverlay, exec, hc, home, theme, notify, layout, window, checking } from "herdr";
+
+function findNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+function isReviewsVisible() {
+  const root = layout();
+  if (!root) return true;
+  const panel = findNode(root, "panel");
+  if (panel?.hidden) return false;
+  const body = findNode(root, "panel-body");
+  if (body && body.active && body.active !== "reviews") return false;
+  return true;
+}
 
 const REPO = "{{MAIN_REPO}}";
 const POLL_MS = 60_000;
 
-const PR_FIELDS = `
+const PR_FIELDS_BASE = `
   ... on PullRequest {
     number
     title
@@ -18,21 +37,12 @@ const PR_FIELDS = `
     headRefOid
     mergeStateStatus
     reviewDecision
-    updatedAt
     author { login }
-    comments(last: 20) {
-      nodes {
-        author { login }
-        body
-        createdAt
-      }
-    }
     reviews(last: 15) {
       nodes {
         author { login }
         state
         submittedAt
-        commit { oid }
       }
     }
     reviewThreads(first: 50) {
@@ -57,12 +67,62 @@ const PR_FIELDS = `
   }
 `;
 
-function buildQuery(searchStr) {
-  return `query { search(query: "${searchStr}", type: ISSUE, first: 20) { issueCount nodes { ${PR_FIELDS} } } }`;
+// Include recent comments only for My Work (where "Ask Maximus" shows pending `/maximus review` requests).
+// Skipping comments on Needs My Review avoids fetching megabytes of CI/Terraform bot plans.
+const PR_FIELDS_WITH_COMMENTS = `
+  ... on PullRequest {
+    number
+    title
+    url
+    isDraft
+    headRefName
+    headRefOid
+    mergeStateStatus
+    reviewDecision
+    author { login }
+    comments(last: 5) {
+      nodes {
+        author { login }
+        body
+        createdAt
+      }
+    }
+    reviews(last: 15) {
+      nodes {
+        author { login }
+        state
+        submittedAt
+      }
+    }
+    reviewThreads(first: 50) {
+      nodes { isResolved }
+    }
+    commits(last: 1) {
+      nodes {
+        commit {
+          statusCheckRollup {
+            state
+            contexts(first: 15) {
+              nodes {
+                __typename
+                ... on CheckRun { name status conclusion }
+                ... on StatusContext { context state }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+`;
+
+function buildQuery(searchStr, includeComments = false) {
+  const fields = includeComments ? PR_FIELDS_WITH_COMMENTS : PR_FIELDS_BASE;
+  return `query { search(query: "${searchStr}", type: ISSUE, first: 20) { issueCount nodes { ${fields} } } }`;
 }
 
-async function querySearch(searchStr) {
-  const q = buildQuery(searchStr);
+async function querySearch(searchStr, includeComments = false) {
+  const q = buildQuery(searchStr, includeComments);
   let lastErr = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     const r = await exec("gh", ["api", "graphql", "-f", `query=${q}`]);
@@ -144,7 +204,7 @@ function matchesQuery(pr, rawQuery) {
 
 async function queryPRByNumber(repo, number) {
   const [owner, name] = repo.split("/");
-  const q = `query { repository(owner: "${owner}", name: "${name}") { pullRequest(number: ${number}) { ${PR_FIELDS} } } }`;
+  const q = `query { repository(owner: "${owner}", name: "${name}") { pullRequest(number: ${number}) { ${PR_FIELDS_BASE} } } }`;
   const r = await exec("gh", ["api", "graphql", "-f", `query=${q}`]);
   if (r.code !== 0) throw new Error((r.stderr || r.stdout || `gh exited ${r.code}`).trim());
   const parsed = JSON.parse(r.stdout);
@@ -202,9 +262,14 @@ export default class Reviews extends View {
     this.searchInput.on("focus", (_e, cx) => { this.searchFocused = true; cx.notify(); });
     this.searchInput.on("blur", (_e, cx) => { this.searchFocused = false; cx.notify(); });
     this.handle = cx.focus_handle();
+    this.lastFetchedAt = 0;
 
-    this.refresh(cx);
-    cx.timer.every(POLL_MS, (cx) => this.refresh(cx));
+    if (checking()) return;
+    if (isReviewsVisible()) this.refresh(cx);
+    cx.timer.every(POLL_MS, (cx) => {
+      if (window()?.active === false || !isReviewsVisible()) return;
+      this.refresh(cx);
+    });
   }
 
   refresh(cx) {
@@ -215,13 +280,14 @@ export default class Reviews extends View {
     cx.spawn(async (cx) => {
       try {
         const [mw, tr] = await Promise.all([
-          querySearch(`repo:${REPO} is:pr is:open author:@me sort:updated-desc`),
-          querySearch(`repo:${REPO} is:pr is:open review-requested:@me sort:updated-desc`),
+          querySearch(`repo:${REPO} is:pr is:open author:@me sort:updated-desc`, true),
+          querySearch(`repo:${REPO} is:pr is:open review-requested:@me sort:updated-desc`, false),
         ]);
         this.myWork = (mw?.nodes ?? []).map(parsePR).filter(Boolean);
         this.myWorkTotal = mw?.issueCount ?? this.myWork.length;
         this.toReview = (tr?.nodes ?? []).map(parsePR).filter(Boolean);
         this.toReviewTotal = tr?.issueCount ?? this.toReview.length;
+        this.lastFetchedAt = Date.now();
         this.error = null;
       } catch (e) {
         this.error = String(e?.message || e);
@@ -915,6 +981,9 @@ export default class Reviews extends View {
   }
 
   render(cx) {
+    if (!checking() && !this.loading && isReviewsVisible() && window()?.active !== false && Date.now() - this.lastFetchedAt >= POLL_MS) {
+      this.refresh(cx);
+    }
     const t = theme();
     const stop = (_e, cx) => cx.stop_propagation();
     const activeBranch = spaces().find((s) => s.active)?.branch ?? null;

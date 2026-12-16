@@ -4,11 +4,14 @@
 //
 // Usage: node explain-pr.mjs <owner/repo> <prNumber> [--model <id>] [--thinking <level>]
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const DEFAULT_MODEL = "google-vertex/gemini-4-neon";
 const DEFAULT_THINKING = "medium";
@@ -57,6 +60,15 @@ function runCmd(cmd, args, opts = {}) {
     maxBuffer: 25 * 1024 * 1024,
     ...opts,
   });
+}
+
+async function runCmdAsync(cmd, args, opts = {}) {
+  const { stdout } = await execFileAsync(cmd, args, {
+    encoding: "utf8",
+    maxBuffer: 25 * 1024 * 1024,
+    ...opts,
+  });
+  return stdout;
 }
 
 function filterAndTrimDiff(rawDiff) {
@@ -124,9 +136,13 @@ function repoSlug(repo) {
   return repo.replace(/[^A-Za-z0-9._-]+/g, "_");
 }
 
-function renderDiagram(graph, outAbsPath) {
-  const stdout = runCmd(RENDERER, ["-", outAbsPath], {
-    input: JSON.stringify(graph),
+async function renderDiagramAsync(graph, outAbsPath) {
+  const stdout = await new Promise((resolve, reject) => {
+    const child = execFile(RENDERER, ["-", outAbsPath], { encoding: "utf8", maxBuffer: 5 * 1024 * 1024 }, (err, out) => {
+      if (err) reject(err);
+      else resolve(out);
+    });
+    child.stdin.end(JSON.stringify(graph));
   });
   const dims = JSON.parse(stdout.trim());
   const relPath = path.relative(APP_HOME, outAbsPath).split(path.sep).join("/");
@@ -182,6 +198,35 @@ ${diffText || "(empty diff)"}
 `;
 }
 
+const MAX_CACHED_PRS = 30;
+
+function pruneCache(keepKey) {
+  try {
+    const entries = fs.readdirSync(CACHE_DIR);
+    const prFiles = [];
+    for (const f of entries) {
+      if (!f.endsWith(".json") || f.endsWith(".status.json")) continue;
+      const key = f.slice(0, -5);
+      try {
+        const st = fs.statSync(path.join(CACHE_DIR, f));
+        prFiles.push({ key, mtimeMs: st.mtimeMs });
+      } catch {}
+    }
+    prFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const evict = new Set(prFiles.slice(MAX_CACHED_PRS).map((x) => x.key));
+    evict.delete(keepKey);
+    if (!evict.size) return;
+    for (const f of entries) {
+      for (const k of evict) {
+        if (f === `${k}.json` || f === `${k}.status.json` || f.startsWith(`${k}-`)) {
+          try { fs.unlinkSync(path.join(CACHE_DIR, f)); } catch {}
+          break;
+        }
+      }
+    }
+  } catch {}
+}
+
 function writeAtomic(filePath, obj) {
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
   fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
@@ -204,19 +249,15 @@ async function main() {
   setStatus({ state: "running", step: "Reading PR diff from GitHub…" });
 
   try {
-    const prJson = runCmd("gh", [
-      "pr", "view", String(number),
-      "--repo", repo,
-      "--json", "number,title,body,url,headRefOid,headRefName,baseRefName,files,additions,deletions",
+    const [prJson, rawDiff] = await Promise.all([
+      runCmdAsync("gh", [
+        "pr", "view", String(number),
+        "--repo", repo,
+        "--json", "number,title,body,url,headRefOid,headRefName,baseRefName,files,additions,deletions",
+      ]),
+      runCmdAsync("gh", ["pr", "diff", String(number), "--repo", repo]).catch(() => ""),
     ]);
     const pr = JSON.parse(prJson);
-
-    let rawDiff = "";
-    try {
-      rawDiff = runCmd("gh", ["pr", "diff", String(number), "--repo", repo]);
-    } catch {
-      rawDiff = "";
-    }
     const { diff } = filterAndTrimDiff(rawDiff);
 
     setStatus({ state: "running", step: `Explaining with ${model.split("/").pop()} (${thinking})…` });
@@ -254,14 +295,10 @@ async function main() {
       }
     }
 
-    let beforeImg = null;
-    let afterImg = null;
-    if (beforeGraph) {
-      beforeImg = renderDiagram(beforeGraph, path.join(CACHE_DIR, `${prefix}before-${stamp}.png`));
-    }
-    if (afterGraph) {
-      afterImg = renderDiagram(afterGraph, path.join(CACHE_DIR, `${prefix}after-${stamp}.png`));
-    }
+    const [beforeImg, afterImg] = await Promise.all([
+      beforeGraph ? renderDiagramAsync(beforeGraph, path.join(CACHE_DIR, `${prefix}before-${stamp}.png`)) : null,
+      afterGraph ? renderDiagramAsync(afterGraph, path.join(CACHE_DIR, `${prefix}after-${stamp}.png`)) : null,
+    ]);
 
     const record = {
       repo,
@@ -281,6 +318,7 @@ async function main() {
     const cacheFile = path.join(CACHE_DIR, `${slug}-${number}.json`);
     writeAtomic(cacheFile, record);
     setStatus({ state: "done", step: "Done", cacheUpdatedAt: record.updatedAt });
+    pruneCache(`${slug}-${number}`);
 
     process.stdout.write(JSON.stringify(record));
   } catch (err) {

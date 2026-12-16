@@ -306,6 +306,9 @@ core_children herdr-mods "$HOME/.config/herdr-app/mods"      # my own mods (gene
 ovl_children herdr-app/mods "$HOME/.config/herdr-app/mods"   # Herdr's shipped mods and personal clones
 ovl herdr-app/themes "$HOME/.config/herdr-app/themes"
 ovl herdr-app/layouts "$HOME/.config/herdr-app/layouts"
+for f in hmd hmd-open hmd-view hmd-default-open; do
+  core "herdr/md-viewer/bin/$f" "$HOME/.local/bin/$f"
+done
 
 # Skills: one home, ~/.agents/skills. pi and agy read it directly and ~/.claude/skills links to it. agent-swap/ owns delegate
 # and plan-handoff. Third-party snapshots live in the overlay. Superpowers comes from pi's git package.

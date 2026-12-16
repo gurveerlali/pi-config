@@ -1,49 +1,150 @@
 #!/usr/bin/env bash
-# hmd-open <path> [ignored-cwd]: for iTerm Semantic History. Opens a .md path in a herdr pane
-# beside the focused pane. Relative paths resolve against the focused pane's cwd.
-echo "$(date +%T) args: $*" >> /tmp/hmd-open.log
-# The clicked pane is not necessarily focused (iTerm eats Cmd+click, herdr never sees it), so the
-# target is the pane in the focused pane's tab that shows the clicked text and where the path exists.
-# HMD_TARGET_PANE forces the target pane; HMD_FOCUSED_PANE fakes the focused pane (both for testing).
+# hmd-open <path> [ignored-cwd]: resolves a markdown path (absolute, file:// URI, or relative
+# to the active/calling herdr-app pane's live cwd) and opens it in the current herdr-app window.
+# HMD_TARGET_PANE forces the target pane; HMD_DEBUG=1 logs to /tmp/hmd-open.log.
 set -uo pipefail
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-raw="${1:-}"; [ -n "$raw" ] || exit 2
-H="${HERDR_BIN_PATH:-$(command -v herdr)}"
-read -r pane p < <(HERDR="$H" python3 - "$raw" <<'EOF'
-import json, os, subprocess, sys
+
+here="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")" && pwd)"
+log() { [ "${HMD_DEBUG:-0}" = 1 ] && echo "$(date +%T) $*" >> /tmp/hmd-open.log || true; }
+
+log "args: $*"
+raw="${1:-}"
+[ -n "$raw" ] || exit 2
+
+HAPP="${HERDR_APP_BIN:-$(command -v herdr-app 2>/dev/null || true)}"
+[ -n "$HAPP" ] || { log "herdr-app not found"; exit 1; }
+
+resolved_vars="$(HAPP="$HAPP" python3 -c '
+import json, os, re, shlex, subprocess, sys
+from urllib.parse import unquote, urlparse
+
 raw = sys.argv[1]
-H = os.environ["HERDR"]
-def herdr(*a):
-    return subprocess.run([H, *a], capture_output=True, text=True).stdout
-rel = raw.split(":")[0] if not raw.startswith("file://") else raw[7:]
-rel = os.path.expanduser(rel)
-panes = json.loads(herdr("pane", "list"))["result"]["panes"]
-forced = os.environ.get("HMD_TARGET_PANE")
-focused = os.environ.get("HMD_FOCUSED_PANE") or next((p["pane_id"] for p in panes if p.get("focused")), None)
-if forced:
-    cands = [p for p in panes if p["pane_id"] == forced]
+happ = os.environ["HAPP"]
+
+def run_json(cmd):
+    try:
+        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
+        return json.loads(out)
+    except Exception:
+        return None
+
+status = run_json([happ, "status"])
+ls = run_json([happ, "ls"])
+if not status or not ls:
+    raise SystemExit(1)
+
+# Map terminal address -> live cwd from herdr-core (single fast call).
+hc_cwds = {}
+hc_ls = run_json(["hc", "ls", "--json"])
+if isinstance(hc_ls, dict):
+    for t in hc_ls.get("terminals", []):
+        if t.get("address") and t.get("cwd"):
+            hc_cwds[t["address"]] = t["cwd"]
+
+# Decode file:// URIs and strip optional :line[:col] or #L... suffixes when literal path does not exist.
+if raw.startswith("file://"):
+    parsed = urlparse(raw)
+    rel = unquote(parsed.path)
 else:
-    tab = next((p["tab_id"] for p in panes if p["pane_id"] == focused), None)
-    cands = sorted((p for p in panes if p["tab_id"] == tab), key=lambda p: p["pane_id"] != focused)
-def resolve(p):
-    return os.path.normpath(os.path.join(p.get("foreground_cwd") or p["cwd"], rel))
+    rel = raw
+rel = os.path.expanduser(rel)
+rel_stripped = re.sub(r"(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?(?:-\d+)?)$", "", rel)
+
+# Collect pane records with their space, tab, terminal, and live cwd.
+panes = []
+for sp in ls.get("spaces", []):
+    for tb in sp.get("tabs", []):
+        for tm in tb.get("terminals", []):
+            pid = tm.get("pane")
+            if not pid:
+                continue
+            tid = tm.get("terminal") or ""
+            cwd = hc_cwds.get(tid) or sp.get("folder") or os.path.expanduser("~")
+            panes.append({
+                "pane": pid,
+                "space": sp.get("id", ""),
+                "tab": tb.get("id", ""),
+                "terminal": tid,
+                "cwd": cwd,
+            })
+
+forced = os.environ.get("HMD_TARGET_PANE")
+hc_tid = os.environ.get("HC_TERMINAL_ID")
+focused = os.environ.get("HMD_FOCUSED_PANE") or status.get("focused_pane")
+
+if forced:
+    cands = [p for p in panes if p["pane"] == forced]
+elif hc_tid and any(p["terminal"] == hc_tid for p in panes):
+    mine = next(p for p in panes if p["terminal"] == hc_tid)
+    cands = sorted(
+        (p for p in panes if p["tab"] == mine["tab"]),
+        key=lambda p: p["pane"] != mine["pane"],
+    )
+else:
+    tab = next((p["tab"] for p in panes if p["pane"] == focused), status.get("tab"))
+    cands = sorted(
+        (p for p in panes if p["tab"] == tab),
+        key=lambda p: p["pane"] != focused,
+    )
+
+def resolve_path(p):
+    for candidate in (rel, rel_stripped):
+        full = os.path.normpath(os.path.join(p["cwd"], candidate)) if not os.path.isabs(candidate) else os.path.normpath(candidate)
+        if os.path.exists(full):
+            return full, True
+    full = os.path.normpath(os.path.join(p["cwd"], rel_stripped)) if not os.path.isabs(rel_stripped) else os.path.normpath(rel_stripped)
+    return full, False
+
 def shows(p):
-    return raw in herdr("pane", "read", p["pane_id"], "--source", "visible")
-exists = [p for p in cands if os.path.exists(resolve(p))]
-pick = next((p for p in exists if shows(p)), None) or (exists[0] if exists else None) \
-    or next((p for p in cands if shows(p)), None) or (cands[0] if cands else None)
+    if not p["terminal"]:
+        return False
+    try:
+        screen = subprocess.check_output(["hc", "read", p["terminal"]], text=True, stderr=subprocess.DEVNULL, timeout=2)
+        return raw in screen or os.path.basename(rel_stripped) in screen
+    except Exception:
+        return False
+
+exists = [(p, full) for p in cands for full, ok in [resolve_path(p)] if ok]
+pick = None
+if len(exists) == 1:
+    pick = exists[0]
+elif len(exists) > 1:
+    pick = next(((p, full) for p, full in exists if shows(p)), exists[0])
+elif cands:
+    p0 = cands[0]
+    pick = (p0, resolve_path(p0)[0])
+
 if pick:
-    print(pick["pane_id"], resolve(pick))
-EOF
-)
-[ -n "${pane:-}" ] || { echo "$(date +%T) no target pane for $raw" >> /tmp/hmd-open.log; exit 1; }
-echo "$(date +%T) pane $pane -> $p" >> /tmp/hmd-open.log
-if [ -d "$p" ]; then   # directory: open its newest .md (README.md wins ties by recency only)
-  newest=$(ls -t "$p"/*.md "$p"/*.markdown 2>/dev/null | head -1)
-  echo "$(date +%T) dir $p -> ${newest:-none}" >> /tmp/hmd-open.log
-  if [ -z "$newest" ]; then osascript -e "display notification \"no .md in $p\" with title \"hmd\"" 2>/dev/null; exit 0; fi
+    p, full = pick
+    print("pane=" + shlex.quote(p["pane"]))
+    print("space=" + shlex.quote(p["space"]))
+    print("p=" + shlex.quote(full))
+' "$raw")"
+eval "$resolved_vars"
+
+[ -n "${pane:-}" ] || { log "no target pane for $raw"; exit 1; }
+log "pane $pane (space ${space:-}) -> $p"
+
+if [ -d "$p" ]; then
+  newest="$(ls -t "$p"/*.md "$p"/*.markdown 2>/dev/null | head -1)"
+  log "dir $p -> ${newest:-none}"
+  if [ -z "$newest" ]; then
+    osascript -e "display notification \"no .md in $p\" with title \"hmd\"" 2>/dev/null || true
+    exit 0
+  fi
   p="$newest"
 fi
-if [ ! -f "$p" ]; then echo "$(date +%T) not a file: $p (raw: $raw)" >> /tmp/hmd-open.log; osascript -e "display notification \"not found: $p\" with title \"hmd\"" 2>/dev/null; exit 1; fi
-case "$p" in *.md|*.markdown) ;; *) exec open "$p";; esac   # non-markdown: macOS default app
-HERDR_ENV=1 HERDR_PANE_ID="$pane" HERDR_WORKSPACE_ID="${pane%%:*}" exec "$HOME/.local/bin/hmd" "$p"
+
+if [ ! -f "$p" ]; then
+  log "not a file: $p (raw: $raw)"
+  osascript -e "display notification \"not found: $p\" with title \"hmd\"" 2>/dev/null || true
+  exit 1
+fi
+
+case "$p" in
+  *.md|*.markdown) ;;
+  *) exec open "$p" ;;
+esac
+
+exec "$here/hmd" --pane "$pane" --space "${space:-}" "$p"

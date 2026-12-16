@@ -3,7 +3,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, closeOverlay, exec, readTextFile, appHome, theme, notify, shared, setShared, settings } from "herdr";
+import { props, closeOverlay, exec, readTextFile, appHome, theme, notify, shared, setShared, settings, checking } from "herdr";
 
 const DEFAULT_REPO = "{{MAIN_REPO}}";
 const MODEL = "google-vertex/gemini-4-neon";
@@ -40,6 +40,7 @@ export default class Dunce extends View {
     this.error = null;
     this.size = { width: 760, height: 700 };
 
+    if (checking()) return;
     if (this.number > 0) {
       setShared("dunce.last", {
         repo: this.repo,

@@ -43,16 +43,19 @@ fi
 prev=$(current "${TYPES[0]}")
 if [ "$prev" != "$ID" ]; then mkdir -p "$(dirname "$STATE")"; echo "$prev" > "$STATE"; fi
 
-mkdir -p "$HOME/Applications"
+mkdir -p "$HOME/Applications" "$HOME/.local/bin"
+# Point hmd.app at the stable ~/.local/bin symlink so moving the repo never breaks the droplet.
+ln -sf "$here/hmd-default-open" "$HOME/.local/bin/hmd-default-open"
+RUNNER="$HOME/.local/bin/hmd-default-open"
 rm -rf "$APP"
 osacompile -o "$APP" -e "
 on open theFiles
   repeat with f in theFiles
-    do shell script quoted form of \"$here/hmd-default-open\" & \" \" & quoted form of POSIX path of f & \" >/dev/null 2>&1 &\"
+    do shell script quoted form of \"$RUNNER\" & \" \" & quoted form of POSIX path of f & \" >/dev/null 2>&1 &\"
   end repeat
 end open
 on run
-  display notification \"hmd opens .md files in herdr; open a file instead\" with title \"hmd\"
+  display notification \"hmd opens .md files in Herdr; open a file instead\" with title \"hmd\"
 end run"
 P="$APP/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "$ID" "$P"

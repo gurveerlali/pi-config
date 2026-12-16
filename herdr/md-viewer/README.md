@@ -71,10 +71,19 @@ Still open: OSC 8 `file://` links (pi's read/write headers) open in the macOS de
 ## Default .md app: hmd.app (2026-11-03)
 OSC 8 `file://` links (pi's read/write headers) and Finder double-clicks go to the macOS default .md app, not
 Semantic History. `bin/hmd-install-opener` builds `~/Applications/hmd.app` (AppleScript droplet, bundle id
-`local.hmd.opener`) and makes it the default for `net.daringfireball.markdown`. It runs `bin/hmd-default-open`:
-herdr client attached to a tty -> `hmd-open` + bring iTerm forward; otherwise, or on failure, VS Code
-(`HMD_FALLBACK_APP`). The previous default is saved in the plugin config dir; `--uninstall` restores it.
+`local.hmd.opener`) and makes it the default for `net.daringfireball.markdown`. It invokes `~/.local/bin/hmd-default-open`
+(symlinked by `install.sh`): if `herdr-app` is running (`herdr-app status`), it opens the markdown file in the current
+`herdr-app` window via `hmd-open` -> `hmd` (`herdr-app do pane.split` / `tab.new`) and raises Herdr; otherwise, or on
+failure, it opens VS Code (`HMD_FALLBACK_APP`). The previous default is saved in the plugin config dir; `--uninstall`
+restores it.
 Gotcha: `LSSetDefaultRoleHandlerForContentType` returns 0 but does nothing on current macOS; use
 `NSWorkspace.setDefaultApplication`. Switching back to VS Code returned userCanceledErr once (likely a
 confirmation dialog); if `--uninstall` fails, use Finder > Get Info > Open with > Change All.
 Tested: `open file.md` -> hmd.app -> viewer split beside the focused pane.
+
+## Herdr app migration (2026-12-16)
+`hmd`, `hmd-open`, and `hmd-default-open` now target `herdr-app` (respecting `HERDR_APP_HOME`, default
+`~/.config/herdr-app/herdr-app.sock`) and `hc`, ignoring retired `herdr` multiplexer environment variables
+(`HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_WORKSPACE_ID`, `HERDR_BIN_PATH`). `hmd-install-opener` points `hmd.app` at
+`~/.local/bin/hmd-default-open` so moving the repo never breaks the droplet. Debug logging to `/tmp/hmd-open.log` is
+opt-in via `HMD_DEBUG=1`.

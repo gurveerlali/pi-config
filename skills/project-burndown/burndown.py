@@ -17,6 +17,7 @@ Config (JSON; relative paths resolve against the config's folder):
 Data file: {"fetched_at": ..., "tickets": [{"id","lane","pr"|null,"created","state"}]}
 Done = merge date of the ticket's PR (gh); if there is no merged PR and Linear
 says Done/Canceled, done = today. Prints the markdown section to stdout."""
+from concurrent.futures import ThreadPoolExecutor
 import argparse, json, subprocess, sys, datetime as dt, os
 
 ap = argparse.ArgumentParser()
@@ -32,13 +33,60 @@ START = dt.date.fromisoformat(cfg["start"]); END = dt.date.fromisoformat(cfg["ta
 today = dt.date.fromisoformat(a.today) if a.today else dt.date.today()
 if END <= START: sys.exit("target must be after start")
 
-merged = {}
-for pr in sorted({t["pr"] for t in d["tickets"] if t["pr"]}):
-    r = subprocess.run(["gh", "pr", "view", str(pr), "--repo", cfg["repo"], "--json", "mergedAt"], capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.exit(f"gh pr view {pr} failed: {r.stderr.strip()}")
-    m = json.loads(r.stdout or "{}").get("mergedAt")
-    if m: merged[pr] = dt.datetime.fromisoformat(m.replace("Z", "+00:00")).astimezone().date()  # local day, like today
+
+def fetch_merged_dates(repo, pr_nums):
+    """Fetch {pr_num: local_merge_date} for all PRs in one batched GraphQL query (with parallel fallback)."""
+    nums = sorted(pr_nums)
+    if not nums:
+        return {}
+    out = {}
+    if "/" in repo:
+        owner, name = repo.split("/", 1)
+        all_ok = True
+        for i in range(0, len(nums), 80):
+            chunk = nums[i:i + 80]
+            body = " ".join(f"p{n}: pullRequest(number: {n}) {{ mergedAt }}" for n in chunk)
+            q = f'query {{ repository(owner: "{owner}", name: "{name}") {{ {body} }} }}'
+            r = subprocess.run(["gh", "api", "graphql", "-f", f"query={q}"], capture_output=True, text=True)
+            if r.returncode != 0:
+                all_ok = False
+                break
+            try:
+                parsed = json.loads(r.stdout or "{}")
+                if parsed.get("errors"):
+                    all_ok = False
+                    break
+                repo_data = (parsed.get("data") or {}).get("repository") or {}
+                for n in chunk:
+                    m = (repo_data.get(f"p{n}") or {}).get("mergedAt")
+                    if m:
+                        out[n] = dt.datetime.fromisoformat(m.replace("Z", "+00:00")).astimezone().date()
+            except Exception:
+                all_ok = False
+                break
+        if all_ok:
+            return out
+        out.clear()
+
+    # Fallback: parallel gh pr view.
+    def _one(pr):
+        r = subprocess.run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "mergedAt"], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"gh pr view {pr} failed: {r.stderr.strip()}")
+        m = json.loads(r.stdout or "{}").get("mergedAt")
+        return pr, (dt.datetime.fromisoformat(m.replace("Z", "+00:00")).astimezone().date() if m else None)
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(8, len(nums))) as pool:
+            for pr, day in pool.map(_one, nums):
+                if day is not None:
+                    out[pr] = day
+    except RuntimeError as e:
+        sys.exit(str(e))
+    return out
+
+
+merged = fetch_merged_dates(cfg["repo"], {t["pr"] for t in d["tickets"] if t["pr"]})
 
 rows = []
 for t in d["tickets"]:
