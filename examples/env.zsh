@@ -7,3 +7,4 @@ export PATH="$HOME/.local/bin:$PATH"
 
 # Hub: pi on Sonnet at low thinking, in your main checkout (see prompts/hub.md "Start")
 # hub() { cd ~/your-repo && pi --model <provider>/claude-sonnet-<version> --thinking low "/hub $*"; }
+# chub() { cd ~/your-repo && claude --model claude-sonnet-5-5 "/hub $*"; }
