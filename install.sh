@@ -284,6 +284,7 @@ ovl settings.json "$PI_DIR/settings.json"
 ovl hub/archived-worktrees.txt "$PI_DIR/hub/archived-worktrees.txt"
 ovl notes "$PI_DIR/notes"
 core prompts/hub.md "$PI_DIR/prompts/hub.md"
+core prompts/hub.md "$HOME/.claude/commands/hub.md"   # same prompt as a Claude Code /hub command
 core prompts/tidy.md "$PI_DIR/prompts/tidy.md"
 core extensions/notes.ts "$PI_DIR/extensions/notes.ts"
 ovl extensions/herdr-agent-state.ts "$PI_DIR/extensions/herdr-agent-state.ts"   # managed by herdr; snapshot kept in the overlay
