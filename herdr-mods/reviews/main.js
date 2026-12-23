@@ -26,6 +26,7 @@ function isReviewsVisible() {
 
 const REPO = "{{MAIN_REPO}}";
 const POLL_MS = 60_000;
+const GH_TIMEOUT_MS = 45_000; // a hung gh must reject, not pin the spinner on
 
 const PR_FIELDS_BASE = `
   ... on PullRequest {
@@ -125,7 +126,7 @@ async function querySearch(searchStr, includeComments = false) {
   const q = buildQuery(searchStr, includeComments);
   let lastErr = null;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const r = await exec("gh", ["api", "graphql", "-f", `query=${q}`]);
+    const r = await exec("gh", ["api", "graphql", "-f", `query=${q}`], { timeout: GH_TIMEOUT_MS });
     if (r.code === 0) {
       const parsed = JSON.parse(r.stdout);
       if (parsed.data?.search) return parsed.data.search;
@@ -205,7 +206,7 @@ function matchesQuery(pr, rawQuery) {
 async function queryPRByNumber(repo, number) {
   const [owner, name] = repo.split("/");
   const q = `query { repository(owner: "${owner}", name: "${name}") { pullRequest(number: ${number}) { ${PR_FIELDS_BASE} } } }`;
-  const r = await exec("gh", ["api", "graphql", "-f", `query=${q}`]);
+  const r = await exec("gh", ["api", "graphql", "-f", `query=${q}`], { timeout: GH_TIMEOUT_MS });
   if (r.code !== 0) throw new Error((r.stderr || r.stdout || `gh exited ${r.code}`).trim());
   const parsed = JSON.parse(r.stdout);
   const pr = parsed.data?.repository?.pullRequest;
@@ -287,11 +288,12 @@ export default class Reviews extends View {
         this.myWorkTotal = mw?.issueCount ?? this.myWork.length;
         this.toReview = (tr?.nodes ?? []).map(parsePR).filter(Boolean);
         this.toReviewTotal = tr?.issueCount ?? this.toReview.length;
-        this.lastFetchedAt = Date.now();
         this.error = null;
       } catch (e) {
         this.error = String(e?.message || e);
       } finally {
+        // Stamp the attempt, not just the success: a failure waits for the next poll instead of refetching at once.
+        this.lastFetchedAt = Date.now();
         this.loading = false;
         cx.notify();
       }
@@ -981,9 +983,6 @@ export default class Reviews extends View {
   }
 
   render(cx) {
-    if (!checking() && !this.loading && isReviewsVisible() && window()?.active !== false && Date.now() - this.lastFetchedAt >= POLL_MS) {
-      this.refresh(cx);
-    }
     const t = theme();
     const stop = (_e, cx) => cx.stop_propagation();
     const activeBranch = spaces().find((s) => s.active)?.branch ?? null;
