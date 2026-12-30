@@ -66,12 +66,12 @@ After any removal, run `git -C <repo root> worktree prune` per repo, then contin
 |---|---|---|
 | hub | folder `{{REPO_ROOT}}`, name `{{REPO_NAME}}` | unchanged, tag `HUB` (never changed by tidy) |
 | ARC | folder in archive list | unchanged |
-| REV | {{MAIN_REPO}} only: branch `{{BRANCH_PREFIX}}/review-<login>-pr<n>` | `<login><n>` (login lowercased, strip chars outside `[a-z0-9_-]`) |
+| REV | {{MAIN_REPO}} only: branch `{{BRANCH_PREFIX}}/review-<login>-pr<n>` | `<n>-<login>` (PR number first; login lowercased, strip chars outside `[a-z0-9_-]`) |
 | PR | branch has an OPEN or MERGED PR in its repo (ignore CLOSED) | {{MAIN_REPO}}: `<PR number>`. Other repos: `<prefix><PR number>`, e.g. `pi-ext57` |
 | ENG | {{MAIN_REPO}} only: other `{{BRANCH_PREFIX}}/<ticket>-<topic>` (e.g. `eng-123-...`) | `<ticket number>`, e.g. `123` |
 | TSK | anything else, incl. any non-{{MAIN_REPO}} branch without a PR | `task-<topic>` |
 
-For TSK, keep the space's current name if it is a `task-*` name **or any custom name {{OWNER}} chose** (e.g. `<project>`): only rename a TSK space whose current name is a leftover number-style label (a bare number like `5458`, `<login><n>` from an old review, or `<prefix><n>` from a PR that is gone), deriving `<topic>` from the branch or folder (`{{REPO_ROOT}}-task-demo-slides` → `task-demo-slides`). PR, ENG and REV names are always enforced.
+For TSK, keep the space's current name if it is a `task-*` name **or any custom name {{OWNER}} chose** (e.g. `<project>`): only rename a TSK space whose current name is a leftover number-style label (a bare number like `5458`, `<login><n>` or `<n>-<login>` from an old review, or `<prefix><n>` from a PR that is gone), deriving `<topic>` from the branch or folder (`{{REPO_ROOT}}-task-demo-slides` → `task-demo-slides`). PR, ENG and REV names are always enforced.
 
 **PR name prefix** is per repo, so numbers from different repos never collide: {{MAIN_REPO}} uses none (bare `5870`); every other repo uses its directory name (`pi-config57`) unless `PREFIX_OVERRIDE` in `tidylib.py` shortens it (`pi-extensions` → `pi-ext`). Add an entry there for a long repo name.
 

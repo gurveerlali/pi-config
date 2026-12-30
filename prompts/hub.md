@@ -50,7 +50,7 @@ Request: $ARGUMENTS
    |---|---|---|
    | {{OWNER}}'s own PR | `<n>`, e.g. `4968` | `PR` |
    | Ticket with no PR yet | `<number>`, e.g. `123` | `ENG` |
-   | Review of someone else's PR | `<login><n>`, e.g. `alice123` | `REV` |
+   | Review of someone else's PR | `<n>-<login>`, e.g. `123-alice` | `REV` |
    | Misc task, no ticket or PR | `task-<topic>` | `TSK` |
 
    - For `<login>`, lowercase the author's GitHub login and drop any characters outside `[a-z0-9_-]`.
