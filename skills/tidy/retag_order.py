@@ -66,7 +66,7 @@ for s, (repo, br, rc) in zip(spaces_, space_git):
         else:
             m = re.match(rf'{BRANCH_PREFIX}/review-(.+)-pr(\d+)$', br) if repo.is_main else None
             if m:
-                login = re.sub(r'[^a-z0-9_-]', '', m.group(1).lower()); r.update(kind='REV', num=int(m.group(2)), target=f'{login}{m.group(2)}')
+                login = re.sub(r'[^a-z0-9_-]', '', m.group(1).lower()); r.update(kind='REV', num=int(m.group(2)), target=f'{m.group(2)}-{login}')
             else:
                 prs = [p for p in ((prs_by_slug.get(repo.slug) or {}).get(br) or []) if p.get('state') in ('OPEN', 'MERGED')] if repo.slug else []
                 if prs:
